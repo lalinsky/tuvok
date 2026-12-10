@@ -11,6 +11,8 @@ use super::{App, DiffLine, Focus, MissingTrack, Mode, RowValue, TagRow, TrackLab
 use crate::{metadata, tags};
 
 const HELP: &str = "space select · A all · e edit · E edit multi-line · a add · d remove · u revert · s save · q quit";
+const IMPORT_HELP: &str =
+    "space select · A all · e edit · a add · d remove · u revert · o open release · s save · q quit";
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let [header, body, footer] =
@@ -67,11 +69,49 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     if modified > 0 {
         spans.push(format!(" · {modified} modified").yellow());
     }
-    if let Some(album) = &app.album {
-        spans.push(" · ".into());
-        spans.push(album.title.clone().bold());
-    }
+    let Some(album) = &app.album else {
+        frame.render_widget(Line::from(spans), area);
+        return;
+    };
+    spans.push(" · ".into());
+    let title_x = area.x + spans.iter().map(Span::width).sum::<usize>() as u16;
+    spans.push(album.title.clone().bold());
     frame.render_widget(Line::from(spans), area);
+    // The album title links to the release page.
+    if title_x < area.right() {
+        let title_area = Rect::new(title_x, area.y, area.right() - title_x, 1);
+        link(frame.buffer_mut(), title_area, &album.title, &album.url);
+    }
+}
+
+/// Turns text already rendered at `area` into an OSC 8 hyperlink, in
+/// terminals that support them. The opening sequence goes into the first
+/// cell and the closing one into the last, both with their width forced to
+/// one column, as ratatui documents for links. Skipped for text with wide
+/// characters, where one character isn't one cell.
+fn link(buffer: &mut ratatui::buffer::Buffer, area: Rect, text: &str, url: &str) {
+    use ratatui::buffer::CellDiffOption;
+    use std::num::NonZeroU16;
+    use unicode_width::UnicodeWidthChar;
+    if !text.chars().all(|c| c.width() == Some(1)) {
+        return;
+    }
+    let chars: Vec<char> = text.chars().take(area.width as usize).collect();
+    let Some(last) = chars.len().checked_sub(1) else { return };
+    let open = format!("\x1b]8;;{url}\x1b\\");
+    let close = "\x1b]8;;\x1b\\";
+    let one = CellDiffOption::ForcedWidth(NonZeroU16::MIN);
+    let first = if last == 0 {
+        format!("{open}{}{close}", chars[0])
+    } else {
+        format!("{open}{}", chars[0])
+    };
+    buffer[(area.x, area.y)].set_symbol(&first).set_diff_option(one);
+    if last > 0 {
+        buffer[(area.x + last as u16, area.y)]
+            .set_symbol(&format!("{}{close}", chars[last]))
+            .set_diff_option(one);
+    }
 }
 
 /// A row of the track list in import mode.
@@ -498,6 +538,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         Mode::EditValue { .. } => Line::from(" Enter apply · Esc cancel · separate values with ;").dark_gray(),
         _ => match &app.status {
             Some(status) => Line::from(format!(" {status}")).yellow(),
+            None if app.album.is_some() => Line::from(format!(" {IMPORT_HELP}")).dark_gray(),
             None => Line::from(format!(" {HELP}")).dark_gray(),
         },
     };

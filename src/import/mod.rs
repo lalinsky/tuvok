@@ -281,6 +281,7 @@ pub fn run(paths: &[PathBuf], release: Option<&str>) -> Result<()> {
 
     let album = AlbumInfo {
         title: release_summary(&release),
+        url: format!("https://musicbrainz.org/release/{}", release.id),
         missing: assignment
             .missing
             .iter()

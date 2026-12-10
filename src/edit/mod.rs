@@ -72,6 +72,8 @@ pub struct AlbumInfo {
     pub multi_disc: bool,
     /// Problems found while importing, e.g. files fpcalc couldn't read.
     pub warnings: Vec<String>,
+    /// The release's MusicBrainz page.
+    pub url: String,
 }
 
 impl FileEntry {
@@ -594,6 +596,13 @@ impl App {
             KeyCode::Char('w') if self.album.as_ref().is_some_and(|a| !a.warnings.is_empty()) => {
                 self.mode = Mode::Warnings;
             }
+            KeyCode::Char('o') if self.album.is_some() => {
+                let url = self.album.as_ref().map(|a| a.url.clone()).unwrap_or_default();
+                self.status = Some(match open_in_browser(&url) {
+                    Ok(()) => format!("Opened {url}"),
+                    Err(err) => format!("Cannot open {url}: {err}"),
+                });
+            }
             KeyCode::Char('c') if ctrl => self.request_quit(),
             KeyCode::Tab | KeyCode::BackTab => {
                 self.focus = match self.focus {
@@ -696,6 +705,19 @@ impl App {
 }
 
 /// Fields edited in the multi-line editor by default.
+/// Opens a URL with the desktop's default handler, without waiting for it.
+fn open_in_browser(url: &str) -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+    let program = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    Command::new(program)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+}
+
 fn is_multiline_field(name: &str) -> bool {
     name == "lyrics" || name.starts_with("lyrics:")
 }

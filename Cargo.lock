@@ -2146,6 +2146,7 @@ dependencies = [
  "serde_json",
  "strsim",
  "tempfile",
+ "unicode-width",
  "ureq",
 ]
 
