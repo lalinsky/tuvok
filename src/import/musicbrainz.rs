@@ -42,22 +42,34 @@ impl Client {
         *last = Some(Instant::now());
     }
 
-    /// GETs a URL, retrying with backoff when the server is busy (503, 504).
+    /// GETs a URL, retrying when the server is busy (503, 504). Waits as
+    /// long as `Retry-After` asks, or backs off exponentially.
     fn get<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T> {
         let mut delay = Duration::from_secs(2);
         let mut attempt = 1;
         loop {
             self.throttle();
-            match self.agent.get(url).call() {
-                Ok(mut response) => {
-                    return response.body_mut().read_json().context("cannot parse MusicBrainz response");
-                }
-                Err(ureq::Error::StatusCode(503 | 504)) if attempt < MAX_ATTEMPTS => {
-                    thread::sleep(delay);
+            let mut response = self
+                .agent
+                .get(url)
+                .call()
+                .with_context(|| format!("MusicBrainz request failed: {url}"))?;
+            let status = response.status().as_u16();
+            match status {
+                200 => return response.body_mut().read_json().context("cannot parse MusicBrainz response"),
+                503 | 504 if attempt < MAX_ATTEMPTS => {
+                    let retry_after = response
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                        .map(Duration::from_secs);
+                    thread::sleep(retry_after.unwrap_or(delay).max(REQUEST_INTERVAL));
                     delay *= 2;
                     attempt += 1;
                 }
-                Err(err) => return Err(err).with_context(|| format!("MusicBrainz request failed: {url}")),
+                404 => bail!("not found on MusicBrainz: {url}"),
+                _ => bail!("MusicBrainz request failed with HTTP {status}: {url}"),
             }
         }
     }

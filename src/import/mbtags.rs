@@ -25,7 +25,9 @@ fn credits(credit: &[ArtistCredit]) -> Credits {
     for part in credit {
         c.name.push_str(&part.name);
         c.name.push_str(&part.joinphrase);
-        c.sort_name.push_str(&part.artist.sort_name);
+        // Like Picard, fall back to the credited name.
+        let sort_name = if part.artist.sort_name.is_empty() { &part.name } else { &part.artist.sort_name };
+        c.sort_name.push_str(sort_name);
         c.sort_name.push_str(&part.joinphrase);
         c.names.push(part.name.clone());
         c.ids.push(part.artist.id.clone());
@@ -62,6 +64,63 @@ fn unique(values: impl IntoIterator<Item = String>) -> Vec<String> {
     out
 }
 
+/// MusicBrainz's "Various Artists".
+const VARIOUS_ARTISTS_ID: &str = "89ad4ac3-39f7-470e-963a-56509c546377";
+
+/// Fields `track_metadata` is responsible for. When a release doesn't
+/// provide one, it is removed, so nothing stale from an earlier tagging is
+/// left behind.
+pub const MANAGED_FIELDS: &[&str] = &[
+    "album",
+    "musicbrainz_albumid",
+    "date",
+    "releasecountry",
+    "barcode",
+    "asin",
+    "releasestatus",
+    "script",
+    "albumartist",
+    "albumartistsort",
+    "albumartists",
+    "musicbrainz_albumartistid",
+    "label",
+    "catalognumber",
+    "compilation",
+    "musicbrainz_releasegroupid",
+    "releasetype",
+    "originaldate",
+    "originalyear",
+    "totaldiscs",
+    "discnumber",
+    "media",
+    "discsubtitle",
+    "totaltracks",
+    "title",
+    "tracknumber",
+    "musicbrainz_trackid",
+    "musicbrainz_recordingid",
+    "artist",
+    "artistsort",
+    "artists",
+    "musicbrainz_artistid",
+    "isrc",
+];
+
+/// Applies the tags for a track over a file's tags: managed fields are set
+/// or removed. When the release changes, the disc ID of the old one is
+/// removed too. Other fields are kept.
+pub fn apply(metadata: &mut Metadata, tags: &Metadata) {
+    if metadata.get("musicbrainz_albumid") != tags.get("musicbrainz_albumid") {
+        metadata.remove("musicbrainz_discid");
+    }
+    for name in MANAGED_FIELDS {
+        match tags.get(name) {
+            Some(values) => metadata.set(name, values.to_vec()),
+            None => metadata.remove(name),
+        }
+    }
+}
+
 /// The tags for one track of a release.
 pub fn track_metadata(release: &Release, medium: &Medium, track: &Track) -> Metadata {
     let mut m = Metadata::new();
@@ -81,6 +140,9 @@ pub fn track_metadata(release: &Release, medium: &Medium, track: &Track) -> Meta
     set(&mut m, "albumartist", album_artist.name);
     set(&mut m, "albumartistsort", album_artist.sort_name);
     set_all(&mut m, "albumartists", album_artist.names);
+    if album_artist.ids.iter().any(|id| id == VARIOUS_ARTISTS_ID) {
+        set(&mut m, "compilation", "1");
+    }
     set_all(&mut m, "musicbrainz_albumartistid", album_artist.ids);
     set_all(
         &mut m,
@@ -194,9 +256,36 @@ mod tests {
         assert_eq!(values(&m, "artist"), ["A"]);
         assert_eq!(values(&m, "musicbrainz_recordingid"), ["r1"]);
         assert_eq!(values(&m, "isrc"), ["GBAAA9400001"]);
+        // Not a Various Artists release.
+        assert!(m.get("compilation").is_none());
         // Empty values aren't set.
+        assert!(m.get("barcode").is_none());
         assert!(m.get("barcode").is_none());
         assert!(m.get("asin").is_none());
         assert!(m.get("discsubtitle").is_none());
+    }
+
+    #[test]
+    fn stale_fields_are_removed() {
+        let release = release();
+        let medium = &release.media[0];
+        let tags = track_metadata(&release, medium, &medium.tracks[0]);
+        let mut file = Metadata::new();
+        for (name, value) in [
+            ("barcode", "old"),
+            ("discsubtitle", "Bonus Disc"),
+            ("compilation", "1"),
+            ("musicbrainz_discid", "olddisc"),
+            ("musicbrainz_albumid", "oldrel"),
+            ("genre", "Big Beat"),
+        ] {
+            file.set(name, vec![value.into()]);
+        }
+        apply(&mut file, &tags);
+        for name in ["barcode", "discsubtitle", "compilation", "musicbrainz_discid"] {
+            assert!(file.get(name).is_none(), "{name} kept");
+        }
+        assert_eq!(values(&file, "musicbrainz_albumid"), ["rel"]);
+        assert_eq!(values(&file, "genre"), ["Big Beat"]);
     }
 }

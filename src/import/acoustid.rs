@@ -100,13 +100,16 @@ pub fn lookup(
             form.push((format!("duration.{i}"), (fp.duration.round() as u64).to_string()));
             form.push((format!("fingerprint.{i}"), fp.fingerprint.clone()));
         }
-        let response: Response = agent
+        // Errors come with a JSON body explaining them, also for HTTP 4xx.
+        let mut http = agent
             .post(LOOKUP_URL)
             .send_form(form.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-            .context("AcoustID lookup failed")?
+            .context("AcoustID lookup failed")?;
+        let code = http.status().as_u16();
+        let response: Response = http
             .body_mut()
             .read_json()
-            .context("cannot parse AcoustID response")?;
+            .with_context(|| format!("AcoustID lookup failed with HTTP {code}"))?;
         if response.status != "ok" {
             let message = response.error.map_or_else(|| "unknown error".into(), |e| e.message);
             bail!("AcoustID lookup failed: {message}");

@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Row, Table, Wrap};
 
 use super::input::Input;
-use super::{App, DiffLine, Focus, MatchSignal, Mode, RowValue, TagRow, TrackLabel};
+use super::{App, DiffLine, Focus, MatchSignal, MissingTrack, Mode, RowValue, TagRow, TrackLabel};
 use crate::{metadata, tags};
 
 const HELP: &str = "space select · A all · e edit · E edit multi-line · a add · d remove · u revert · s save · q quit";
@@ -26,6 +26,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     match app.mode {
         Mode::ConfirmSave { scroll } => draw_confirm_save(frame, app, scroll),
         Mode::ConfirmQuit => draw_confirm_quit(frame, app),
+        Mode::Warnings => draw_warnings(frame, app),
         Mode::EditText { .. } => draw_text_editor(frame, app),
         _ => {}
     }
@@ -47,60 +48,135 @@ fn highlight_style(focused: bool) -> Style {
 
 fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     let modified = app.modified_count();
-    let mut spans = match &app.album {
-        Some(album) => {
-            let mut spans = vec![" tuvok import · ".bold(), album.title.clone().into()];
-            if !album.missing.is_empty() {
-                spans.push(format!(" · {} missing", album.missing.len()).yellow());
-            }
-            let unmatched = app.files.iter().filter(|f| f.track.is_none()).count();
-            if unmatched > 0 {
-                spans.push(format!(" · {unmatched} unmatched").yellow());
-            }
-            if !album.warnings.is_empty() {
-                spans.push(format!(" · {} warnings", album.warnings.len()).red());
-            }
-            spans
+    let plural = |n: usize, word: &str| if n == 1 { format!("{n} {word}") } else { format!("{n} {word}s") };
+    let mode = if app.album.is_some() { " tuvok import" } else { " tuvok edit" };
+    let mut spans = vec![mode.bold(), format!(" · {}", plural(app.files.len(), "file")).into()];
+    // Counts before the album title, so a long title doesn't hide them.
+    if let Some(album) = &app.album {
+        if !album.missing.is_empty() {
+            spans.push(format!(" · {} missing", album.missing.len()).yellow());
         }
-        None => vec![" tuvok edit".bold(), format!(" · {} files", app.files.len()).into()],
-    };
+        let unmatched = app.files.iter().filter(|f| f.track.is_none()).count();
+        if unmatched > 0 {
+            spans.push(format!(" · {unmatched} unmatched").yellow());
+        }
+        if !album.warnings.is_empty() {
+            spans.push(format!(" · {} (w)", plural(album.warnings.len(), "warning")).red());
+        }
+    }
     if modified > 0 {
         spans.push(format!(" · {modified} modified").yellow());
+    }
+    if let Some(album) = &app.album {
+        spans.push(" · ".into());
+        spans.push(album.title.clone().bold());
     }
     frame.render_widget(Line::from(spans), area);
 }
 
+/// A row of the track list in import mode.
+enum TrackRow<'a> {
+    File(usize),
+    Missing(&'a MissingTrack),
+}
+
+/// The rows of the track list: files in track order with the missing tracks
+/// in their place, then unmatched files.
+fn track_rows<'a>(app: &App, missing: &'a [MissingTrack]) -> Vec<TrackRow<'a>> {
+    let mut missing: Vec<&MissingTrack> = missing.iter().collect();
+    missing.sort_by_key(|m| (m.disc, m.position));
+    let mut missing = missing.into_iter().peekable();
+    let mut rows = Vec::new();
+    for (i, file) in app.files.iter().enumerate() {
+        let key = file.track.as_ref().map(|t| (t.disc, t.position));
+        while let Some(m) = missing.next_if(|m| key.is_none_or(|k| (m.disc, m.position) < k)) {
+            rows.push(TrackRow::Missing(m));
+        }
+        rows.push(TrackRow::File(i));
+    }
+    rows.extend(missing.map(TrackRow::Missing));
+    rows
+}
+
+fn file_prefix(app: &App, i: usize) -> Vec<Span<'static>> {
+    let selected = if app.selected.contains(&i) { "● " } else { "  " };
+    let modified = if app.files[i].is_modified() { "* ".yellow() } else { "  ".into() };
+    vec![selected.cyan(), modified]
+}
+
 fn draw_files(frame: &mut Frame, app: &mut App, area: Rect) {
-    let items: Vec<ListItem> = app
-        .files
+    if let Some(album) = app.album.clone() {
+        draw_tracks(frame, app, area, &album);
+        return;
+    }
+    let items: Vec<ListItem> = (0..app.files.len())
+        .map(|i| {
+            let mut spans = file_prefix(app, i);
+            spans.push(app.files[i].display.clone().into());
+            ListItem::new(Line::from(spans))
+        })
+        .collect();
+    let list = List::new(items)
+        .block(pane_block(files_title(app, "Files"), app.focus == Focus::Files))
+        .highlight_style(highlight_style(app.focus == Focus::Files));
+    frame.render_stateful_widget(list, area, &mut app.file_state);
+}
+
+/// The track list in import mode: two lines per row, files and missing
+/// tracks mixed. The cursor moves over files only, so scrolling is done here
+/// to also bring missing tracks at the end into view.
+fn draw_tracks(frame: &mut Frame, app: &mut App, area: Rect, album: &super::AlbumInfo) {
+    let rows = track_rows(app, &album.missing);
+    let cursor = app.cursor();
+    let selected = rows.iter().position(|r| matches!(r, TrackRow::File(i) if *i == cursor)).unwrap_or(0);
+    let items: Vec<ListItem> = rows
         .iter()
-        .enumerate()
-        .map(|(i, file)| {
-            let selected = if app.selected.contains(&i) { "● " } else { "  " };
-            let modified = if file.is_modified() { "* ".yellow() } else { "  ".into() };
-            let prefix = vec![selected.cyan(), modified];
-            match &app.album {
-                Some(album) => ListItem::new(track_item(prefix, &file.display, file.track.as_ref(), album.multi_disc)),
-                None => {
-                    let mut spans = prefix;
-                    spans.push(file.display.clone().into());
-                    ListItem::new(Line::from(spans))
-                }
+        .map(|row| match row {
+            TrackRow::File(i) => ListItem::new(track_item(
+                file_prefix(app, *i),
+                &app.files[*i].display,
+                app.files[*i].track.as_ref(),
+                album.multi_disc,
+            )),
+            TrackRow::Missing(m) => {
+                let number = if album.multi_disc {
+                    format!("{}-{:02}", m.disc, m.position)
+                } else {
+                    format!("{:>2}", m.position)
+                };
+                ListItem::new(Text::from(vec![
+                    Line::from(format!("    {number} ─── {}", m.title)).dark_gray(),
+                    Line::from("       ← missing").yellow(),
+                ]))
             }
         })
         .collect();
 
-    let name = if app.album.is_some() { "Tracks" } else { "Files" };
-    let title = if app.selected.is_empty() {
+    // Every row is two lines high.
+    let visible = (area.height.saturating_sub(2) / 2).max(1) as usize;
+    let mut offset = app.list_offset.min(selected);
+    if selected >= offset + visible {
+        offset = selected + 1 - visible;
+    }
+    // On the last file, show what comes after it too.
+    let last_file = rows.iter().rposition(|r| matches!(r, TrackRow::File(_)));
+    if last_file == Some(selected) {
+        offset = offset.max(rows.len().saturating_sub(visible)).min(selected);
+    }
+    app.list_offset = offset;
+    let mut state = ListState::default().with_offset(offset).with_selected(Some(selected));
+    let list = List::new(items)
+        .block(pane_block(files_title(app, "Tracks"), app.focus == Focus::Files))
+        .highlight_style(highlight_style(app.focus == Focus::Files));
+    frame.render_stateful_widget(list, area, &mut state);
+}
+
+fn files_title(app: &App, name: &str) -> String {
+    if app.selected.is_empty() {
         format!(" {name} ")
     } else {
         format!(" {name} · {} selected ", app.selected.len())
-    };
-    let focused = app.focus == Focus::Files;
-    let list = List::new(items)
-        .block(pane_block(title, focused))
-        .highlight_style(highlight_style(focused));
-    frame.render_stateful_widget(list, area, &mut app.file_state);
+    }
 }
 
 /// A signal that doesn't clearly support the match, as a short note:
@@ -436,6 +512,19 @@ fn draw_confirm_save(frame: &mut Frame, app: &App, scroll: u16) {
         .scroll((scroll, 0));
     frame.render_widget(Clear, popup);
     frame.render_widget(paragraph, popup);
+}
+
+fn draw_warnings(frame: &mut Frame, app: &App) {
+    let warnings = app.album.as_ref().map(|a| a.warnings.as_slice()).unwrap_or_default();
+    let area = frame.area();
+    let popup = centered(area, area.width.saturating_sub(8).min(120), (warnings.len() as u16 + 2).min(area.height.saturating_sub(4)));
+    let text: Vec<Line> = warnings.iter().map(|w| Line::from(format!(" {w}"))).collect();
+    let block = Block::bordered()
+        .title(" Warnings ")
+        .title_bottom(" any key closes ")
+        .border_style(Style::new().fg(Color::Red));
+    frame.render_widget(Clear, popup);
+    frame.render_widget(Paragraph::new(text).block(block).wrap(Wrap { trim: false }), popup);
 }
 
 fn draw_confirm_quit(frame: &mut Frame, app: &App) {

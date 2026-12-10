@@ -27,6 +27,8 @@ pub struct FileInfo {
     pub stem: String,
     /// Whether fpcalc could fingerprint the file.
     pub fingerprinted: bool,
+    /// Whether the fingerprint was looked up on AcoustID.
+    pub looked_up: bool,
     /// Recording MBIDs from AcoustID, with the match score.
     pub recordings: Vec<(String, f64)>,
 }
@@ -38,10 +40,10 @@ impl FileInfo {
         stem: String,
         fingerprint: Option<&acoustid::Fingerprint>,
         duration: Option<f64>,
-        matches: &[acoustid::Match],
+        matches: Option<&[acoustid::Match]>,
     ) -> Self {
         let mut recordings: Vec<(String, f64)> = Vec::new();
-        for m in matches {
+        for m in matches.unwrap_or_default() {
             for recording in &m.recordings {
                 match recordings.iter_mut().find(|(id, _)| *id == recording.id) {
                     Some((_, score)) => *score = score.max(m.score),
@@ -54,6 +56,7 @@ impl FileInfo {
             tags,
             stem,
             fingerprinted: fingerprint.is_some(),
+            looked_up: matches.is_some(),
             recordings,
         }
     }
@@ -129,6 +132,7 @@ pub enum SignalKind {
     Length,
     Number,
     Title,
+    RecordingId,
 }
 
 pub fn format_length(seconds: f64) -> String {
@@ -145,6 +149,8 @@ pub fn pair_signals(file: &FileInfo, track: &TrackInfo, multi_disc: bool) -> Vec
     // Fingerprint: strong evidence either way, if AcoustID knows the file.
     let (fp_file, fp_score) = if !file.fingerprinted {
         ("not fingerprinted".to_string(), 0.0)
+    } else if !file.looked_up {
+        ("AcoustID lookup failed".to_string(), 0.0)
     } else if file.recordings.is_empty() {
         ("unknown to AcoustID".to_string(), 0.0)
     } else {
@@ -202,6 +208,7 @@ pub fn pair_signals(file: &FileInfo, track: &TrackInfo, multi_disc: bool) -> Vec
         .get("title")
         .and_then(|v| v.first())
         .map(String::as_str)
+        .filter(|t| !t.trim().is_empty())
         .unwrap_or_else(|| title_from_stem(&file.stem));
     let (a, b) = (normalize(title), normalize(&track.title));
     let score = if !a.is_empty() && !b.is_empty() {
@@ -215,6 +222,16 @@ pub fn pair_signals(file: &FileInfo, track: &TrackInfo, multi_disc: bool) -> Vec
         file: title.to_string(),
         score,
     });
+
+    // Recording ID from an earlier tagging, when present.
+    if let Some(id) = file.tags.get("musicbrainz_recordingid").and_then(|v| v.first()) {
+        signals.push(Signal {
+            kind: SignalKind::RecordingId,
+            track: String::new(),
+            file: if *id == track.recording { "same".into() } else { "different".into() },
+            score: if *id == track.recording { 4.0 } else { -1.0 },
+        });
+    }
 
     signals
 }
@@ -292,8 +309,8 @@ pub fn existing_release_score(files: &[FileInfo], release_id: &str) -> f64 {
 }
 
 /// Candidate release IDs, best first, from AcoustID matches and existing
-/// release IDs in the tags. Ranked by how many files they contain, minus how
-/// far their track count is from the number of files.
+/// release IDs in the tags. Ranked by how many files they contain, then by
+/// how close their track count is to the number of files.
 pub fn candidate_releases(files: &[FileInfo], matches: &[Vec<acoustid::Match>]) -> Vec<String> {
     struct Candidate {
         files: usize,
@@ -332,13 +349,16 @@ pub fn candidate_releases(files: &[FileInfo], matches: &[Vec<acoustid::Match>]) 
             }
         }
     }
-    let n = files.len() as f64;
-    let rank = |c: &Candidate| {
-        let fit = c.track_count.map_or(0.0, |t| (t as f64 - n).abs());
-        c.files as f64 - 0.5 * fit + if c.from_tags { 2.0 } else { 0.0 }
-    };
+    // Coverage first, so a partial album beats singles containing one of its
+    // tracks; then how close the track count is to the number of files.
     // Stable sort keeps the AcoustID order for ties.
-    order.sort_by(|a, b| rank(&candidates[b]).total_cmp(&rank(&candidates[a])));
+    let n = files.len() as i64;
+    let key = |c: &Candidate| {
+        let coverage = c.files + if c.from_tags { 2 } else { 0 };
+        let fit = c.track_count.map_or(i64::MAX, |t| (i64::from(t) - n).abs());
+        (std::cmp::Reverse(coverage), fit)
+    };
+    order.sort_by_key(|id| key(&candidates[id]));
     order
 }
 
@@ -370,6 +390,7 @@ mod tests {
             tags,
             stem: String::new(),
             fingerprinted: true,
+            looked_up: true,
             recordings: Vec::new(),
         }
     }
@@ -431,6 +452,34 @@ mod tests {
         assert_eq!((length.track.as_str(), length.file.as_str()), ("0:46", "0:47"));
         assert_eq!(signals[2].score, 0.0); // no track number tag
         assert_eq!(pair_score(&f, &t, false), signals.iter().map(|s| s.score).sum::<f64>());
+    }
+
+    #[test]
+    fn partial_albums_beat_singles() {
+        use acoustid::{Match, Recording, Release};
+        let release = |id: &str, tracks| Release {
+            id: id.into(),
+            track_count: Some(tracks),
+        };
+        // File 1 is on the album and a 4-track single, file 2 only on the album.
+        let matches = vec![
+            vec![Match {
+                score: 1.0,
+                recordings: vec![Recording {
+                    id: "r1".into(),
+                    releases: vec![release("single", 4), release("album", 13)],
+                }],
+            }],
+            vec![Match {
+                score: 1.0,
+                recordings: vec![Recording {
+                    id: "r2".into(),
+                    releases: vec![release("album", 13)],
+                }],
+            }],
+        ];
+        let files = vec![FileInfo::default(), FileInfo::default()];
+        assert_eq!(candidate_releases(&files, &matches), ["album", "single"]);
     }
 
     #[test]

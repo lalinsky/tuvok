@@ -12,13 +12,14 @@ mod musicbrainz;
 
 use std::io::Write;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
 
-use crate::edit::{self, AlbumInfo, FileEntry, MatchSignal, TrackLabel};
+use crate::edit::{self, AlbumInfo, FileEntry, MatchSignal, MissingTrack, TrackLabel};
 use matching::{Assignment, FileInfo, TrackInfo};
 use musicbrainz::Release;
 
@@ -30,6 +31,8 @@ const MIN_ACOUSTID_SCORE: f64 = 0.5;
 fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(30)))
+        // Status codes are checked by the callers, which read error bodies.
+        .http_status_as_error(false)
         .user_agent(concat!(
             "tuvok/",
             env!("CARGO_PKG_VERSION"),
@@ -88,6 +91,7 @@ fn signal_name(kind: matching::SignalKind) -> &'static str {
         matching::SignalKind::Length => "length",
         matching::SignalKind::Number => "#",
         matching::SignalKind::Title => "title",
+        matching::SignalKind::RecordingId => "recording ID",
     }
 }
 
@@ -104,20 +108,21 @@ fn release_summary(release: &Release) -> String {
             parts.push(v.to_string());
         }
     }
-    let formats: Vec<String> = release.media.iter().filter_map(|m| m.format.clone()).collect();
-    if !formats.is_empty() {
-        let mut unique: Vec<String> = Vec::new();
-        for f in formats {
-            if !unique.contains(&f) {
-                unique.push(f);
-            }
+    // Like Picard: "2×CD + DVD".
+    let mut formats: Vec<(String, usize)> = Vec::new();
+    for medium in &release.media {
+        let format = medium.format.clone().unwrap_or_else(|| "(unknown)".into());
+        match formats.iter_mut().find(|(f, _)| *f == format) {
+            Some((_, count)) => *count += 1,
+            None => formats.push((format, 1)),
         }
-        let format = unique.join(" + ");
-        parts.push(if release.media.len() > 1 {
-            format!("{}×{format}", release.media.len())
-        } else {
-            format
-        });
+    }
+    if !formats.is_empty() {
+        let text: Vec<String> = formats
+            .into_iter()
+            .map(|(f, n)| if n > 1 { format!("{n}×{f}") } else { f })
+            .collect();
+        parts.push(text.join(" + "));
     }
     if let Some(info) = release.label_info.first() {
         let label = [
@@ -138,6 +143,10 @@ fn release_summary(release: &Release) -> String {
 pub fn run(paths: &[PathBuf], release: Option<&str>) -> Result<()> {
     let forced_release = release.map(musicbrainz::parse_release_id).transpose()?;
 
+    if Command::new("fpcalc").arg("-version").output().is_err() {
+        bail!("cannot run fpcalc; install Chromaprint (e.g. the libchromaprint-tools package)");
+    }
+
     let (mut entries, errors) = edit::load_files(paths);
     for error in &errors {
         eprintln!("skipped {error}");
@@ -154,13 +163,24 @@ pub fn run(paths: &[PathBuf], release: Option<&str>) -> Result<()> {
 
     // Look up the fingerprints we have.
     let known: Vec<usize> = (0..entries.len()).filter(|&i| fingerprints[i].is_some()).collect();
-    let mut matches: Vec<Vec<acoustid::Match>> = vec![Vec::new(); entries.len()];
-    if forced_release.is_none() || !known.is_empty() {
-        let fps: Vec<acoustid::Fingerprint> = known.iter().filter_map(|&i| fingerprints[i].clone()).collect();
-        let results = acoustid::lookup(&agent, &fps, |n| progress(&format!("Looking up {n}/{}", fps.len())))?;
-        for (&i, mut result) in known.iter().zip(results) {
-            result.retain(|m| m.score >= MIN_ACOUSTID_SCORE);
-            matches[i] = result;
+    // `None` for files that weren't looked up.
+    let mut matches: Vec<Option<Vec<acoustid::Match>>> = vec![None; entries.len()];
+    let fps: Vec<acoustid::Fingerprint> = known.iter().filter_map(|&i| fingerprints[i].clone()).collect();
+    match acoustid::lookup(&agent, &fps, |n| progress(&format!("Looking up {n}/{}", fps.len()))) {
+        Ok(results) => {
+            for (&i, mut result) in known.iter().zip(results) {
+                result.retain(|m| m.score >= MIN_ACOUSTID_SCORE);
+                matches[i] = Some(result);
+            }
+        }
+        // With a given release, fingerprints are only extra evidence.
+        Err(err) if forced_release.is_some() => {
+            eprintln!("\r\x1b[K{err:#}");
+            warnings.push(format!("{err:#}"));
+        }
+        Err(err) => {
+            progress("");
+            return Err(err);
         }
     }
 
@@ -171,13 +191,16 @@ pub fn run(paths: &[PathBuf], release: Option<&str>) -> Result<()> {
         .map(|((entry, fp), m)| {
             let stem = entry.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             let duration = if fp.is_none() { file_duration(&entry.path) } else { None };
-            FileInfo::new(entry.original.clone(), stem, fp.as_ref(), duration, m)
+            FileInfo::new(entry.original.clone(), stem, fp.as_ref(), duration, m.as_deref())
         })
         .collect();
 
     let candidates = match &forced_release {
         Some(id) => vec![id.clone()],
-        None => matching::candidate_releases(&infos, &matches),
+        None => {
+            let found: Vec<Vec<acoustid::Match>> = matches.iter().map(|m| m.clone().unwrap_or_default()).collect();
+            matching::candidate_releases(&infos, &found)
+        }
     };
     if candidates.is_empty() {
         progress("");
@@ -188,11 +211,14 @@ pub fn run(paths: &[PathBuf], release: Option<&str>) -> Result<()> {
     }
 
     // Fetch the best candidates and score each by matching files to tracks.
+    // A candidate that can't be fetched is replaced by the next one.
     let client = musicbrainz::Client::new(agent);
-    let to_fetch: Vec<&String> = candidates.iter().take(MAX_CANDIDATES).collect();
     let mut scored: Vec<(Release, Vec<TrackInfo>, Assignment)> = Vec::new();
-    for (n, id) in to_fetch.iter().enumerate() {
-        progress(&format!("Fetching releases {}/{}", n + 1, to_fetch.len()));
+    for (n, id) in candidates.iter().take(2 * MAX_CANDIDATES).enumerate() {
+        if scored.len() == MAX_CANDIDATES {
+            break;
+        }
+        progress(&format!("Fetching release {}", n + 1));
         match client.release(id) {
             Ok(release) => {
                 let tracks = matching::tracks(&release);
@@ -210,8 +236,9 @@ pub fn run(paths: &[PathBuf], release: Option<&str>) -> Result<()> {
     progress("");
     scored.sort_by(|a, b| b.2.score.total_cmp(&a.2.score));
     for (release, tracks, assignment) in &scored {
+        let barcode = release.barcode.as_deref().filter(|b| !b.is_empty()).unwrap_or("no barcode");
         eprintln!(
-            "{:7.1}  {}  ({}/{} tracks)",
+            "{:7.1}  {} · {barcode}  ({}/{} tracks)",
             assignment.score,
             release_summary(release),
             tracks.len() - assignment.missing.len(),
@@ -238,9 +265,7 @@ pub fn run(paths: &[PathBuf], release: Option<&str>) -> Result<()> {
             .collect();
         let medium = &release.media[track.medium];
         let tags = mbtags::track_metadata(&release, medium, &medium.tracks[track.track]);
-        for (name, values) in tags.iter() {
-            entry.metadata.set(name, values.to_vec());
-        }
+        mbtags::apply(&mut entry.metadata, &tags);
         entry.track = Some(TrackLabel {
             disc: track.disc,
             position: track.position,
@@ -259,7 +284,11 @@ pub fn run(paths: &[PathBuf], release: Option<&str>) -> Result<()> {
         missing: assignment
             .missing
             .iter()
-            .map(|&t| format!("{}-{:02} {}", tracks[t].disc, tracks[t].position, tracks[t].title))
+            .map(|&t| MissingTrack {
+                disc: tracks[t].disc,
+                position: tracks[t].position,
+                title: tracks[t].title.clone(),
+            })
             .collect(),
         multi_disc,
         warnings,

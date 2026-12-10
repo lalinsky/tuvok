@@ -54,12 +54,20 @@ pub struct MatchSignal {
     pub score: f64,
 }
 
+/// A release track with no file.
+#[derive(Debug, Clone)]
+pub struct MissingTrack {
+    pub disc: u32,
+    pub position: u32,
+    pub title: String,
+}
+
 /// The release being imported, shown in the header.
 #[derive(Debug, Clone, Default)]
 pub struct AlbumInfo {
     pub title: String,
-    /// Release tracks with no file, as "disc-position title".
-    pub missing: Vec<String>,
+    /// Release tracks with no file.
+    pub missing: Vec<MissingTrack>,
     /// Whether the release has more than one disc.
     pub multi_disc: bool,
     /// Problems found while importing, e.g. files fpcalc couldn't read.
@@ -108,6 +116,8 @@ pub enum Mode {
     },
     ConfirmSave { scroll: u16 },
     ConfirmQuit,
+    /// Showing the import warnings.
+    Warnings,
 }
 
 pub struct App {
@@ -119,6 +129,9 @@ pub struct App {
     pub mode: Mode,
     pub status: Option<String>,
     pub file_state: ListState,
+    /// First visible row of the track list in import mode, where rows
+    /// include missing tracks and so differ from file indexes.
+    pub list_offset: usize,
     pub tag_state: TableState,
     quit: bool,
 }
@@ -199,6 +212,7 @@ impl App {
             mode: Mode::Normal,
             status: None,
             file_state: ListState::default().with_selected(Some(0)),
+            list_offset: 0,
             tag_state: TableState::default().with_selected(Some(0)),
             quit: false,
         }
@@ -568,6 +582,7 @@ impl App {
                 KeyCode::Char('n') | KeyCode::Esc => Mode::Normal,
                 _ => Mode::ConfirmQuit,
             },
+            Mode::Warnings => Mode::Normal,
         };
     }
 
@@ -576,6 +591,9 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Char('q') => self.request_quit(),
+            KeyCode::Char('w') if self.album.as_ref().is_some_and(|a| !a.warnings.is_empty()) => {
+                self.mode = Mode::Warnings;
+            }
             KeyCode::Char('c') if ctrl => self.request_quit(),
             KeyCode::Tab | KeyCode::BackTab => {
                 self.focus = match self.focus {
