@@ -1,7 +1,11 @@
+mod edit;
+mod formats;
+mod metadata;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -54,9 +58,21 @@ fn main() -> Result<()> {
             for path in &paths {
                 collect_files(path, &mut files)?;
             }
-            for file in &files {
-                println!("{}", file.display());
+            if files.is_empty() {
+                bail!("no audio files found");
             }
+            let (entries, errors) = edit::load_files(&files);
+            if entries.is_empty() {
+                for error in &errors {
+                    eprintln!("{error}");
+                }
+                bail!("no files could be loaded");
+            }
+            let result = edit::run(entries, errors.len());
+            for error in &errors {
+                eprintln!("skipped {error}");
+            }
+            result?;
         }
     }
     Ok(())

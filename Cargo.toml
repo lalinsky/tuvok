@@ -2,10 +2,14 @@
 name = "tuvok"
 version = "0.1.0"
 edition = "2024"
+license = "GPL-2.0-or-later"
 
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
-crossterm = "0.29.0"
 lofty = "0.26.0"
 ratatui = "0.30.2"
+ratatui-textarea = "0.9.5"
+
+[dev-dependencies]
+tempfile = "3.27.0"

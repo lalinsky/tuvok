@@ -1,0 +1,672 @@
+//! Edit mode: manual tag editing for a set of files.
+
+mod input;
+mod ui;
+
+use std::collections::{BTreeSet, HashSet};
+use std::path::PathBuf;
+
+use anyhow::Result;
+use ratatui::DefaultTerminal;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::widgets::{ListState, TableState};
+use ratatui_textarea::TextArea;
+
+use crate::formats::{self, Format};
+use crate::metadata::{self, Metadata};
+use input::{Input, InputResult};
+
+pub struct FileEntry {
+    pub path: PathBuf,
+    /// Path shown in the UI, relative to the common directory of all files.
+    pub display: String,
+    pub format: Format,
+    /// Tags as they are in the file.
+    pub original: Metadata,
+    /// Tags with the user's changes.
+    pub metadata: Metadata,
+}
+
+impl FileEntry {
+    pub fn is_modified(&self) -> bool {
+        self.original != self.metadata
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowValue {
+    /// All target files have the same values (empty when none has the field).
+    Same(Vec<String>),
+    /// The target files differ; the number of distinct values.
+    Mixed(usize),
+}
+
+#[derive(Debug, Clone)]
+pub struct TagRow {
+    pub name: String,
+    pub value: RowValue,
+    pub modified: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Files,
+    Tags,
+}
+
+pub enum Mode {
+    Normal,
+    /// Entering a new field name.
+    AddField(Input),
+    /// Editing the values of a field inline.
+    EditValue { field: String, mixed: bool, input: Input },
+    /// Editing a single multi-line value (lyrics, long comments).
+    EditText {
+        field: String,
+        mixed: bool,
+        editor: Box<TextArea<'static>>,
+    },
+    ConfirmSave { scroll: u16 },
+    ConfirmQuit,
+}
+
+pub struct App {
+    pub files: Vec<FileEntry>,
+    pub selected: BTreeSet<usize>,
+    pub focus: Focus,
+    pub mode: Mode,
+    pub status: Option<String>,
+    pub file_state: ListState,
+    pub tag_state: TableState,
+    quit: bool,
+}
+
+/// Loads the files. Returns the loaded entries and errors for files that
+/// could not be loaded.
+pub fn load_files(paths: &[PathBuf]) -> (Vec<FileEntry>, Vec<String>) {
+    let root = common_dir(paths);
+    let mut files = Vec::new();
+    let mut errors = Vec::new();
+    for path in paths {
+        match formats::load(path) {
+            Ok((format, metadata)) => {
+                let display = path
+                    .strip_prefix(&root)
+                    .unwrap_or(path)
+                    .display()
+                    .to_string();
+                files.push(FileEntry {
+                    path: path.clone(),
+                    display,
+                    format,
+                    original: metadata.clone(),
+                    metadata,
+                });
+            }
+            Err(err) => errors.push(format!("{}: {err:#}", path.display())),
+        }
+    }
+    (files, errors)
+}
+
+fn common_dir(paths: &[PathBuf]) -> PathBuf {
+    let mut iter = paths.iter().filter_map(|p| p.parent());
+    let Some(first) = iter.next() else {
+        return PathBuf::new();
+    };
+    let mut common = first.to_path_buf();
+    for dir in iter {
+        while !dir.starts_with(&common) {
+            if !common.pop() {
+                return PathBuf::new();
+            }
+        }
+    }
+    common
+}
+
+pub fn run(files: Vec<FileEntry>, skipped: usize) -> Result<()> {
+    let mut app = App::new(files);
+    if skipped > 0 {
+        app.status = Some(format!("Skipped {skipped} file(s) that could not be loaded"));
+    }
+    let mut terminal = ratatui::init();
+    let result = app.run(&mut terminal);
+    ratatui::restore();
+    result
+}
+
+impl App {
+    pub fn new(files: Vec<FileEntry>) -> Self {
+        Self {
+            files,
+            selected: BTreeSet::new(),
+            focus: Focus::Files,
+            mode: Mode::Normal,
+            status: None,
+            file_state: ListState::default().with_selected(Some(0)),
+            tag_state: TableState::default().with_selected(Some(0)),
+            quit: false,
+        }
+    }
+
+    fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+        while !self.quit {
+            terminal.draw(|frame| ui::draw(frame, self))?;
+            if let Event::Key(key) = event::read()?
+                && key.kind == KeyEventKind::Press
+            {
+                self.handle_key(key);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn cursor(&self) -> usize {
+        self.file_state.selected().unwrap_or(0)
+    }
+
+    pub fn tag_cursor(&self) -> usize {
+        self.tag_state.selected().unwrap_or(0)
+    }
+
+    /// The files the tag panel shows and edits: the selection, or the file
+    /// under the cursor when nothing is selected.
+    pub fn targets(&self) -> Vec<usize> {
+        if self.selected.is_empty() {
+            if self.files.is_empty() {
+                vec![]
+            } else {
+                vec![self.cursor()]
+            }
+        } else {
+            self.selected.iter().copied().collect()
+        }
+    }
+
+    pub fn modified_count(&self) -> usize {
+        self.files.iter().filter(|f| f.is_modified()).count()
+    }
+
+    /// Tag rows for the current targets, including fields removed by the user.
+    pub fn rows(&self) -> Vec<TagRow> {
+        let targets: Vec<&FileEntry> = self.targets().into_iter().map(|i| &self.files[i]).collect();
+
+        let mut seen = HashSet::new();
+        let mut names: Vec<&str> = targets
+            .iter()
+            .flat_map(|f| f.original.names().chain(f.metadata.names()))
+            .filter(|name| seen.insert(*name))
+            .collect();
+        names.sort_by_key(|name| metadata::field_sort_key(name));
+
+        names
+            .into_iter()
+            .map(|name| {
+                let per_file: Vec<&[String]> = targets
+                    .iter()
+                    .map(|f| f.metadata.get(name).unwrap_or(&[]))
+                    .collect();
+                let distinct: HashSet<&[String]> = per_file.iter().copied().collect();
+                let value = if distinct.len() == 1 {
+                    RowValue::Same(per_file[0].to_vec())
+                } else {
+                    RowValue::Mixed(distinct.len())
+                };
+                let modified = targets
+                    .iter()
+                    .any(|f| f.original.get(name) != f.metadata.get(name));
+                TagRow {
+                    name: name.to_string(),
+                    value,
+                    modified,
+                }
+            })
+            .collect()
+    }
+
+    fn current_row(&self) -> Option<TagRow> {
+        self.rows().into_iter().nth(self.tag_cursor())
+    }
+
+    fn clamp_tag_cursor(&mut self) {
+        let count = self.rows().len();
+        let cursor = self.tag_cursor().min(count.saturating_sub(1));
+        self.tag_state.select(Some(cursor));
+    }
+
+    fn for_each_target(&mut self, mut f: impl FnMut(&mut FileEntry)) {
+        for i in self.targets() {
+            f(&mut self.files[i]);
+        }
+    }
+
+    pub fn set_field(&mut self, name: &str, values: Vec<String>) {
+        self.for_each_target(|file| file.metadata.set(name, values.clone()));
+    }
+
+    pub fn remove_field(&mut self, name: &str) {
+        self.for_each_target(|file| file.metadata.remove(name));
+        self.clamp_tag_cursor();
+    }
+
+    pub fn revert_field(&mut self, name: &str) {
+        self.for_each_target(|file| {
+            let original = file.original.get(name).map(<[String]>::to_vec).unwrap_or_default();
+            file.metadata.set(name, original);
+        });
+    }
+
+    /// Saves all modified files. Returns the number saved and the errors.
+    pub fn save(&mut self) -> (usize, Vec<String>) {
+        let mut saved = 0;
+        let mut errors = Vec::new();
+        for file in self.files.iter_mut().filter(|f| f.is_modified()) {
+            match formats::save(&file.path, file.format, &file.metadata) {
+                Ok(()) => {
+                    file.original = file.metadata.clone();
+                    saved += 1;
+                }
+                Err(err) => errors.push(format!("{err:#}")),
+            }
+        }
+        (saved, errors)
+    }
+
+    fn move_cursor(&mut self, delta: isize) {
+        let (current, len) = match self.focus {
+            Focus::Files => (self.cursor(), self.files.len()),
+            Focus::Tags => (self.tag_cursor(), self.rows().len()),
+        };
+        if len == 0 {
+            return;
+        }
+        let next = (current as isize).saturating_add(delta).clamp(0, len as isize - 1) as usize;
+        match self.focus {
+            Focus::Files => {
+                self.file_state.select(Some(next));
+                self.clamp_tag_cursor();
+            }
+            Focus::Tags => self.tag_state.select(Some(next)),
+        }
+    }
+
+    fn toggle_selected(&mut self) {
+        let cursor = self.cursor();
+        if !self.selected.remove(&cursor) {
+            self.selected.insert(cursor);
+        }
+        self.clamp_tag_cursor();
+    }
+
+    fn toggle_select_all(&mut self) {
+        if self.selected.len() == self.files.len() {
+            self.selected.clear();
+        } else {
+            self.selected = (0..self.files.len()).collect();
+        }
+        self.clamp_tag_cursor();
+    }
+
+    /// Starts editing a field: inline, or in the multi-line editor for
+    /// lyrics, values containing line breaks, or when `multiline` is set.
+    fn start_edit(&mut self, name: String, multiline: bool) {
+        let row = self.rows().into_iter().find(|r| r.name == name);
+        let (values, mixed) = match row.map(|r| r.value) {
+            Some(RowValue::Same(values)) => (values, false),
+            Some(RowValue::Mixed(_)) => (vec![], true),
+            None => (vec![], false),
+        };
+        let has_newline = values.iter().any(|v| v.contains('\n'));
+        if multiline || has_newline || is_multiline_field(&name) {
+            if values.len() > 1 {
+                self.status = Some(format!("{name} has multiple values, edit it inline with e"));
+                return;
+            }
+            let lines = values
+                .first()
+                .map(|v| v.lines().map(String::from).collect())
+                .unwrap_or_default();
+            let mut editor = TextArea::new(lines);
+            editor.set_cursor_line_style(ratatui::style::Style::new());
+            self.mode = Mode::EditText {
+                field: name,
+                mixed,
+                editor: Box::new(editor),
+            };
+        } else {
+            self.mode = Mode::EditValue {
+                field: name,
+                mixed,
+                input: Input::new(metadata::join_values(&values)),
+            };
+        }
+    }
+
+    /// Applies an edited value. An empty value for a field that differs
+    /// between files leaves the files alone; use `d` to remove it.
+    fn commit_edit(&mut self, field: &str, mixed: bool, values: Vec<String>) {
+        if mixed && values.is_empty() {
+            return;
+        }
+        self.set_field(field, values);
+        self.clamp_tag_cursor();
+        self.select_row(field);
+    }
+
+    fn select_row(&mut self, name: &str) {
+        if let Some(i) = self.rows().iter().position(|r| r.name == name) {
+            self.tag_state.select(Some(i));
+        }
+    }
+
+    fn request_quit(&mut self) {
+        if self.modified_count() > 0 {
+            self.mode = Mode::ConfirmQuit;
+        } else {
+            self.quit = true;
+        }
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        let mode = std::mem::replace(&mut self.mode, Mode::Normal);
+        self.mode = match mode {
+            Mode::Normal => {
+                self.handle_normal_key(key);
+                return;
+            }
+            Mode::AddField(mut input) => match input.handle_key(key) {
+                InputResult::Continue => Mode::AddField(input),
+                InputResult::Cancel => Mode::Normal,
+                InputResult::Submit => {
+                    let name = input.text().trim().to_lowercase();
+                    if metadata::is_valid_field_name(&name) {
+                        self.start_edit(name, false);
+                        return;
+                    }
+                    self.status = Some(format!("Invalid field name: {name:?}"));
+                    Mode::AddField(input)
+                }
+            },
+            Mode::EditValue { field, mixed, mut input } => match input.handle_key(key) {
+                InputResult::Continue => Mode::EditValue { field, mixed, input },
+                InputResult::Cancel => Mode::Normal,
+                InputResult::Submit => {
+                    self.commit_edit(&field, mixed, metadata::split_values(input.text()));
+                    Mode::Normal
+                }
+            },
+            Mode::EditText { field, mixed, mut editor } => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                match key.code {
+                    KeyCode::Esc => Mode::Normal,
+                    KeyCode::Char('s') if ctrl => {
+                        let text = editor.lines().join("\n");
+                        let text = text.trim_end();
+                        let values = if text.trim().is_empty() {
+                            vec![]
+                        } else {
+                            vec![text.to_string()]
+                        };
+                        self.commit_edit(&field, mixed, values);
+                        Mode::Normal
+                    }
+                    _ => {
+                        editor.input(key);
+                        Mode::EditText { field, mixed, editor }
+                    }
+                }
+            }
+            Mode::ConfirmSave { scroll } => match key.code {
+                KeyCode::Char('y') | KeyCode::Enter => {
+                    let (saved, errors) = self.save();
+                    self.status = Some(if errors.is_empty() {
+                        format!("Saved {saved} files")
+                    } else {
+                        format!("Saved {saved} files, {} failed: {}", errors.len(), errors.join("; "))
+                    });
+                    Mode::Normal
+                }
+                KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') => Mode::Normal,
+                KeyCode::Down | KeyCode::Char('j') => Mode::ConfirmSave { scroll: scroll.saturating_add(1) },
+                KeyCode::Up | KeyCode::Char('k') => Mode::ConfirmSave { scroll: scroll.saturating_sub(1) },
+                KeyCode::PageDown => Mode::ConfirmSave { scroll: scroll.saturating_add(10) },
+                KeyCode::PageUp => Mode::ConfirmSave { scroll: scroll.saturating_sub(10) },
+                _ => Mode::ConfirmSave { scroll },
+            },
+            Mode::ConfirmQuit => match key.code {
+                KeyCode::Char('y') => {
+                    self.quit = true;
+                    Mode::Normal
+                }
+                KeyCode::Char('s') => Mode::ConfirmSave { scroll: 0 },
+                KeyCode::Char('n') | KeyCode::Esc => Mode::Normal,
+                _ => Mode::ConfirmQuit,
+            },
+        };
+    }
+
+    fn handle_normal_key(&mut self, key: KeyEvent) {
+        self.status = None;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Char('q') => self.request_quit(),
+            KeyCode::Char('c') if ctrl => self.request_quit(),
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.focus = match self.focus {
+                    Focus::Files => Focus::Tags,
+                    Focus::Tags => Focus::Files,
+                }
+            }
+            KeyCode::Left | KeyCode::Char('h') => self.focus = Focus::Files,
+            KeyCode::Right | KeyCode::Char('l') => self.focus = Focus::Tags,
+            KeyCode::Down | KeyCode::Char('j') => self.move_cursor(1),
+            KeyCode::Up | KeyCode::Char('k') => self.move_cursor(-1),
+            KeyCode::PageDown => self.move_cursor(10),
+            KeyCode::PageUp => self.move_cursor(-10),
+            KeyCode::Home | KeyCode::Char('g') => self.move_cursor(isize::MIN),
+            KeyCode::End | KeyCode::Char('G') => self.move_cursor(isize::MAX),
+            KeyCode::Char(' ') if self.focus == Focus::Files => {
+                self.toggle_selected();
+                self.move_cursor(1);
+            }
+            KeyCode::Char('A') => self.toggle_select_all(),
+            KeyCode::Esc => {
+                self.selected.clear();
+                self.clamp_tag_cursor();
+            }
+            KeyCode::Enter if self.focus == Focus::Files => self.focus = Focus::Tags,
+            KeyCode::Enter | KeyCode::Char('e') => {
+                if let Some(row) = self.current_row() {
+                    self.start_edit(row.name, false);
+                }
+            }
+            KeyCode::Char('E') => {
+                if let Some(row) = self.current_row() {
+                    self.start_edit(row.name, true);
+                }
+            }
+            KeyCode::Char('a') | KeyCode::Char('+') => {
+                if !self.files.is_empty() {
+                    self.mode = Mode::AddField(Input::default());
+                }
+            }
+            KeyCode::Char('d') | KeyCode::Delete => {
+                if let Some(row) = self.current_row() {
+                    self.remove_field(&row.name);
+                }
+            }
+            KeyCode::Char('u') => {
+                if let Some(row) = self.current_row() {
+                    self.revert_field(&row.name);
+                }
+            }
+            KeyCode::Char('s') => {
+                if self.modified_count() > 0 {
+                    self.mode = Mode::ConfirmSave { scroll: 0 };
+                } else {
+                    self.status = Some("Nothing to save".into());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Lines describing the pending changes, per modified file.
+    pub fn diff(&self) -> Vec<(DiffLine, String)> {
+        let mut lines = Vec::new();
+        for file in self.files.iter().filter(|f| f.is_modified()) {
+            lines.push((DiffLine::File, file.display.clone()));
+            let mut seen = HashSet::new();
+            let mut names: Vec<&str> = file
+                .original
+                .names()
+                .chain(file.metadata.names())
+                .filter(|n| seen.insert(*n))
+                .collect();
+            names.sort_by_key(|name| metadata::field_sort_key(name));
+            for name in names {
+                let old = file.original.get(name);
+                let new = file.metadata.get(name);
+                if old == new {
+                    continue;
+                }
+                if let Some(old) = old {
+                    lines.push((DiffLine::Removed, format!("{name}: {}", metadata::join_values(old))));
+                }
+                if let Some(new) = new {
+                    lines.push((DiffLine::Added, format!("{name}: {}", metadata::join_values(new))));
+                }
+            }
+        }
+        lines
+    }
+}
+
+/// Fields edited in the multi-line editor by default.
+fn is_multiline_field(name: &str) -> bool {
+    name == "lyrics" || name.starts_with("lyrics:")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffLine {
+    File,
+    Removed,
+    Added,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(name: &str, fields: &[(&str, &[&str])]) -> FileEntry {
+        let mut metadata = Metadata::new();
+        for (field, values) in fields {
+            metadata.set(field, values.iter().map(|v| v.to_string()).collect());
+        }
+        FileEntry {
+            path: PathBuf::from(name),
+            display: name.to_string(),
+            format: Format::Flac,
+            original: metadata.clone(),
+            metadata,
+        }
+    }
+
+    fn app() -> App {
+        App::new(vec![
+            entry("1.flac", &[("title", &["One"]), ("album", &["Album"])]),
+            entry("2.flac", &[("title", &["Two"]), ("album", &["Album"]), ("genre", &["Rock"])]),
+        ])
+    }
+
+    fn row<'a>(rows: &'a [TagRow], name: &str) -> &'a TagRow {
+        rows.iter().find(|r| r.name == name).unwrap()
+    }
+
+    #[test]
+    fn rows_for_single_file() {
+        let app = app();
+        let rows = app.rows();
+        assert_eq!(rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["title", "album"]);
+        assert_eq!(row(&rows, "title").value, RowValue::Same(vec!["One".into()]));
+    }
+
+    #[test]
+    fn rows_for_selection() {
+        let mut app = app();
+        app.toggle_select_all();
+        let rows = app.rows();
+        assert_eq!(row(&rows, "album").value, RowValue::Same(vec!["Album".into()]));
+        assert_eq!(row(&rows, "title").value, RowValue::Mixed(2));
+        // present in one file only
+        assert_eq!(row(&rows, "genre").value, RowValue::Mixed(2));
+    }
+
+    #[test]
+    fn edit_applies_to_all_selected() {
+        let mut app = app();
+        app.toggle_select_all();
+        app.set_field("genre", vec!["Jazz".into(), "Funk".into()]);
+        for file in &app.files {
+            assert_eq!(file.metadata.get("genre"), Some(&["Jazz".to_string(), "Funk".to_string()][..]));
+        }
+        assert!(row(&app.rows(), "genre").modified);
+        assert_eq!(app.modified_count(), 2);
+    }
+
+    #[test]
+    fn removed_field_stays_visible_and_can_be_reverted() {
+        let mut app = app();
+        app.remove_field("album");
+        let rows = app.rows();
+        let album = row(&rows, "album");
+        assert_eq!(album.value, RowValue::Same(vec![]));
+        assert!(album.modified);
+
+        app.revert_field("album");
+        assert!(!row(&app.rows(), "album").modified);
+        assert_eq!(app.modified_count(), 0);
+    }
+
+    #[test]
+    fn diff_lists_changes() {
+        let mut app = app();
+        app.set_field("title", vec!["Uno".into()]);
+        assert_eq!(
+            app.diff(),
+            vec![
+                (DiffLine::File, "1.flac".to_string()),
+                (DiffLine::Removed, "title: One".to_string()),
+                (DiffLine::Added, "title: Uno".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn lyrics_use_multiline_editor() {
+        let mut app = app();
+        app.start_edit("lyrics".into(), false);
+        assert!(matches!(app.mode, Mode::EditText { .. }));
+        app.start_edit("title".into(), false);
+        assert!(matches!(app.mode, Mode::EditValue { .. }));
+        app.start_edit("title".into(), true);
+        assert!(matches!(app.mode, Mode::EditText { .. }));
+    }
+
+    #[test]
+    fn empty_edit_of_mixed_field_keeps_values() {
+        let mut app = app();
+        app.toggle_select_all();
+        app.commit_edit("title", true, vec![]);
+        assert_eq!(app.modified_count(), 0);
+        app.commit_edit("album", false, vec![]);
+        assert_eq!(app.modified_count(), 2);
+    }
+
+    #[test]
+    fn common_dir_of_paths() {
+        let paths = [PathBuf::from("/a/b/c/1.flac"), PathBuf::from("/a/b/d/2.flac")];
+        assert_eq!(common_dir(&paths), PathBuf::from("/a/b"));
+    }
+}

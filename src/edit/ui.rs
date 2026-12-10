@@ -1,0 +1,307 @@
+//! Rendering for edit mode.
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Clear, List, ListItem, Paragraph, Row, Table, Wrap};
+
+use super::input::Input;
+use super::{App, DiffLine, Focus, Mode, RowValue, TagRow};
+use crate::metadata;
+
+const HELP: &str = "space select · A all · e edit · E edit multi-line · a add · d remove · u revert · s save · q quit";
+
+pub fn draw(frame: &mut Frame, app: &mut App) {
+    let [header, body, footer] =
+        Layout::vertical([Constraint::Length(1), Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
+
+    draw_header(frame, app, header);
+
+    let [left, right] = Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)]).areas(body);
+    draw_files(frame, app, left);
+    draw_tags(frame, app, right);
+    draw_footer(frame, app, footer);
+
+    match app.mode {
+        Mode::ConfirmSave { scroll } => draw_confirm_save(frame, app, scroll),
+        Mode::ConfirmQuit => draw_confirm_quit(frame, app),
+        Mode::EditText { .. } => draw_text_editor(frame, app),
+        _ => {}
+    }
+}
+
+fn pane_block(title: String, focused: bool) -> Block<'static> {
+    let border = if focused { Color::Cyan } else { Color::DarkGray };
+    Block::bordered().title(title).border_style(Style::new().fg(border))
+}
+
+fn highlight_style(focused: bool) -> Style {
+    if focused {
+        Style::new().add_modifier(Modifier::REVERSED)
+    } else {
+        // Set the foreground too, so dimmed text stays readable.
+        Style::new().bg(Color::DarkGray).fg(Color::White)
+    }
+}
+
+fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
+    let modified = app.modified_count();
+    let mut spans = vec![
+        " tuvok edit".bold(),
+        format!(" · {} files", app.files.len()).into(),
+    ];
+    if modified > 0 {
+        spans.push(format!(" · {modified} modified").yellow());
+    }
+    frame.render_widget(Line::from(spans), area);
+}
+
+fn draw_files(frame: &mut Frame, app: &mut App, area: Rect) {
+    let items: Vec<ListItem> = app
+        .files
+        .iter()
+        .enumerate()
+        .map(|(i, file)| {
+            let selected = if app.selected.contains(&i) { "● " } else { "  " };
+            let modified = if file.is_modified() { "* ".yellow() } else { "  ".into() };
+            ListItem::new(Line::from(vec![selected.cyan(), modified, file.display.clone().into()]))
+        })
+        .collect();
+
+    let title = if app.selected.is_empty() {
+        " Files ".to_string()
+    } else {
+        format!(" Files · {} selected ", app.selected.len())
+    };
+    let focused = app.focus == Focus::Files;
+    let list = List::new(items)
+        .block(pane_block(title, focused))
+        .highlight_style(highlight_style(focused));
+    frame.render_stateful_widget(list, area, &mut app.file_state);
+}
+
+fn draw_tags(frame: &mut Frame, app: &mut App, area: Rect) {
+    let mut rows = app.rows();
+    let targets = app.targets();
+
+    let title = match targets.as_slice() {
+        [] => " Tags ".to_string(),
+        [single] => format!(" Tags · {} · {} ", app.files[*single].display, app.files[*single].format.name()),
+        many => format!(" Tags · {} files ", many.len()),
+    };
+
+    // The row being edited inline, if any. A field that is being added gets
+    // a temporary row at the end.
+    let existing_rows = rows.len();
+    let editing = match &app.mode {
+        Mode::AddField(input) => {
+            rows.push(TagRow {
+                name: input.text().to_string(),
+                value: RowValue::Same(vec![]),
+                modified: true,
+            });
+            Some((rows.len() - 1, Cell::Name, input))
+        }
+        Mode::EditValue { field, input, .. } => {
+            let index = match rows.iter().position(|r| &r.name == field) {
+                Some(index) => index,
+                None => {
+                    rows.push(TagRow {
+                        name: field.clone(),
+                        value: RowValue::Same(vec![]),
+                        modified: true,
+                    });
+                    rows.len() - 1
+                }
+            };
+            Some((index, Cell::Value, input))
+        }
+        _ => None,
+    };
+
+    let block = pane_block(title, app.focus == Focus::Tags);
+    let inner = block.inner(area);
+    let name_width = rows
+        .iter()
+        .map(|r| r.name.chars().count() + 1)
+        .max()
+        .unwrap_or(0)
+        .clamp(8, 30) as u16;
+    // marker, spacing, name, spacing, value
+    let value_x = inner.x + 1 + 1 + name_width + 1;
+    let value_width = (inner.x + inner.width).saturating_sub(value_x);
+
+    let edit_style = Style::new().bg(Color::DarkGray).fg(Color::White);
+    let mut cursor = None;
+    let table_rows: Vec<Row> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let marker = if row.modified { "✎".yellow() } else { " ".into() };
+            let mut name = Line::from(row.name.clone()).gray();
+            let mut value = match &row.value {
+                _ if i >= existing_rows => Line::default(),
+                RowValue::Same(values) if values.is_empty() => Line::from("(removed)").dark_gray().italic(),
+                RowValue::Same(values) => Line::from(metadata::join_values(values).replace('\n', " ⏎ ")),
+                RowValue::Mixed(n) => Line::from(format!("‹{n} values›")).dark_gray().italic(),
+            };
+            if let Some((index, cell, input)) = editing
+                && index == i
+            {
+                let width = match cell {
+                    Cell::Name => name_width,
+                    Cell::Value => value_width,
+                };
+                let (visible, column) = visible_input(input, width);
+                let line = Line::from(visible).style(edit_style);
+                match cell {
+                    Cell::Name => name = line,
+                    Cell::Value => {
+                        name = name.bold();
+                        value = line;
+                    }
+                }
+                cursor = Some((cell, column));
+            }
+            Row::new(vec![Line::from(marker), name, value])
+        })
+        .collect();
+
+    let mut state = app.tag_state;
+    let highlight = match editing {
+        Some((index, ..)) => {
+            state.select(Some(index));
+            Style::new()
+        }
+        None => highlight_style(app.focus == Focus::Tags),
+    };
+    let table = Table::new(
+        table_rows,
+        [Constraint::Length(1), Constraint::Length(name_width), Constraint::Fill(1)],
+    )
+    .block(block)
+    .row_highlight_style(highlight);
+    frame.render_stateful_widget(table, area, &mut state);
+
+    match (editing, cursor) {
+        (Some((index, ..)), Some((cell, column))) => {
+            let y = inner.y + (index - state.offset()) as u16;
+            let x = match cell {
+                Cell::Name => inner.x + 2,
+                Cell::Value => value_x,
+            };
+            frame.set_cursor_position(Position::new(x + column, y));
+        }
+        _ => app.tag_state = state,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Cell {
+    Name,
+    Value,
+}
+
+/// The part of the input that fits in `width` columns, scrolled so the
+/// cursor stays visible, and the cursor column within it.
+fn visible_input(input: &Input, width: u16) -> (String, u16) {
+    let width = (width as usize).max(2);
+    // Leave room for the cursor after the last character.
+    let offset = input.cursor().saturating_sub(width - 1);
+    let visible = input.text().chars().skip(offset).take(width).collect();
+    (visible, (input.cursor() - offset) as u16)
+}
+
+fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
+    let line = match &app.mode {
+        Mode::AddField(_) => Line::from(" Field name · Enter next · Esc cancel").dark_gray(),
+        Mode::EditValue { mixed: true, .. } => {
+            Line::from(" Enter apply to all files · Esc cancel · separate values with ; · empty keeps values").dark_gray()
+        }
+        Mode::EditValue { .. } => Line::from(" Enter apply · Esc cancel · separate values with ;").dark_gray(),
+        _ => match &app.status {
+            Some(status) => Line::from(format!(" {status}")).yellow(),
+            None => Line::from(format!(" {HELP}")).dark_gray(),
+        },
+    };
+    frame.render_widget(line, area);
+}
+
+fn draw_text_editor(frame: &mut Frame, app: &mut App) {
+    let area = frame.area();
+    let popup = centered(area, area.width.saturating_sub(8).max(40), area.height.saturating_sub(4).max(10));
+    let targets = app.targets().len();
+    if let Mode::EditText { field, mixed, editor } = &mut app.mode {
+        let scope = if targets > 1 {
+            format!(" · {targets} files")
+        } else {
+            String::new()
+        };
+        let hint = if *mixed {
+            " Ctrl-S apply · Esc cancel · empty keeps values "
+        } else {
+            " Ctrl-S apply · Esc cancel "
+        };
+        editor.set_block(
+            Block::bordered()
+                .title(format!(" {field}{scope} "))
+                .title_bottom(hint)
+                .border_style(Style::new().fg(Color::Cyan)),
+        );
+        frame.render_widget(Clear, popup);
+        frame.render_widget(&**editor, popup);
+    }
+}
+
+fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    )
+}
+
+fn draw_confirm_save(frame: &mut Frame, app: &App, scroll: u16) {
+    let area = frame.area();
+    let popup = centered(area, area.width.saturating_sub(8).max(40), area.height.saturating_sub(4).max(10));
+
+    let lines: Vec<Line> = app
+        .diff()
+        .into_iter()
+        .map(|(kind, text)| match kind {
+            DiffLine::File => Line::from(text).bold(),
+            DiffLine::Removed => Line::from(format!("  - {text}")).red(),
+            DiffLine::Added => Line::from(format!("  + {text}")).green(),
+        })
+        .collect();
+
+    let title = format!(" Save {} files? ", app.modified_count());
+    let block = Block::bordered()
+        .title(title)
+        .title_bottom(" y save · n cancel · j/k scroll ")
+        .border_style(Style::new().fg(Color::Cyan));
+    let paragraph = Paragraph::new(lines)
+        .block(block)
+        .wrap(Wrap { trim: false })
+        .scroll((scroll, 0));
+    frame.render_widget(Clear, popup);
+    frame.render_widget(paragraph, popup);
+}
+
+fn draw_confirm_quit(frame: &mut Frame, app: &App) {
+    let popup = centered(frame.area(), 50, 5);
+    let text = vec![
+        Line::from(format!("{} files have unsaved changes.", app.modified_count())),
+        Line::from(""),
+        Line::from("y quit without saving · s save · n cancel").dark_gray(),
+    ];
+    let block = Block::bordered()
+        .title(" Quit? ")
+        .border_style(Style::new().fg(Color::Yellow));
+    frame.render_widget(Clear, popup);
+    frame.render_widget(Paragraph::new(text).block(block).centered(), popup);
+}
