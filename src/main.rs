@@ -1,6 +1,7 @@
 mod edit;
 mod formats;
 mod metadata;
+mod tags;
 
 use std::fs;
 use std::path::{Path, PathBuf};

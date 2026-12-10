@@ -14,6 +14,7 @@ use ratatui_textarea::TextArea;
 
 use crate::formats::{self, Format};
 use crate::metadata::{self, Metadata};
+use crate::tags;
 use input::{Input, InputResult};
 
 pub struct FileEntry {
@@ -56,8 +57,9 @@ pub enum Focus {
 
 pub enum Mode {
     Normal,
-    /// Entering a new field name.
-    AddField(Input),
+    /// Entering a new field name. `menu` is whether the completion menu is
+    /// open and `choice` the highlighted entry in it.
+    AddField { input: Input, choice: usize, menu: bool },
     /// Editing the values of a field inline.
     EditValue { field: String, mixed: bool, input: Input },
     /// Editing a single multi-line value (lyrics, long comments).
@@ -354,6 +356,31 @@ impl App {
         self.select_row(field);
     }
 
+    /// Field names starting with `prefix`: Picard's known tags and the names
+    /// used in the loaded files that can be typed as they are. Well-known
+    /// fields come first, then alphabetical. Empty for an empty prefix.
+    pub fn field_completions(&self, prefix: &str) -> Vec<String> {
+        let prefix = prefix.trim().to_lowercase();
+        if prefix.is_empty() {
+            return vec![];
+        }
+        let file_names = self
+            .files
+            .iter()
+            .flat_map(|f| f.original.names().chain(f.metadata.names()))
+            .filter(|name| metadata::is_valid_field_name(name) && *name == name.to_lowercase());
+        let names: BTreeSet<&str> = tags::KNOWN_TAGS
+            .iter()
+            .map(|(name, _)| *name)
+            .chain(file_names)
+            .filter(|name| name.starts_with(&prefix))
+            .collect();
+        let mut names: Vec<&str> = names.into_iter().collect();
+        // An exact match first, then well-known fields.
+        names.sort_by_key(|name| (*name != prefix, metadata::field_sort_key(name)));
+        names.into_iter().map(String::from).collect()
+    }
+
     fn select_row(&mut self, name: &str) {
         if let Some(i) = self.rows().iter().position(|r| r.name == name) {
             self.tag_state.select(Some(i));
@@ -375,19 +402,65 @@ impl App {
                 self.handle_normal_key(key);
                 return;
             }
-            Mode::AddField(mut input) => match input.handle_key(key) {
-                InputResult::Continue => Mode::AddField(input),
-                InputResult::Cancel => Mode::Normal,
-                InputResult::Submit => {
-                    let name = input.text().trim().to_lowercase();
-                    if metadata::is_valid_field_name(&name) {
-                        self.start_edit(name, false);
-                        return;
+            Mode::AddField { mut input, choice, menu } => {
+                let completions = if menu {
+                    self.field_completions(input.text())
+                } else {
+                    vec![]
+                };
+                let count = completions.len();
+                match key.code {
+                    // Accept the highlighted name and keep editing it.
+                    KeyCode::Tab => {
+                        if let Some(name) = completions.into_iter().nth(choice) {
+                            input = Input::new(name);
+                        }
+                        Mode::AddField { input, choice: 0, menu: true }
                     }
-                    self.status = Some(format!("Invalid field name: {name:?}"));
-                    Mode::AddField(input)
+                    KeyCode::Down if count > 0 => Mode::AddField {
+                        input,
+                        choice: (choice + 1) % count,
+                        menu,
+                    },
+                    KeyCode::Up if count > 0 => Mode::AddField {
+                        input,
+                        choice: (choice + count - 1) % count,
+                        menu,
+                    },
+                    // The first Esc closes the menu, so a custom name that
+                    // is a prefix of a known one can be entered.
+                    KeyCode::Esc if count > 0 => Mode::AddField {
+                        input,
+                        choice: 0,
+                        menu: false,
+                    },
+                    _ => {
+                        let before = input.text().to_string();
+                        let result = input.handle_key(key);
+                        match result {
+                            // Typing reopens the list and resets the
+                            // highlight; moving the cursor doesn't.
+                            InputResult::Continue if input.text() == before => {
+                                Mode::AddField { input, choice, menu }
+                            }
+                            InputResult::Continue => Mode::AddField { input, choice: 0, menu: true },
+                            InputResult::Cancel => Mode::Normal,
+                            InputResult::Submit => {
+                                let name = match completions.into_iter().nth(choice) {
+                                    Some(name) => name,
+                                    None => input.text().trim().to_lowercase(),
+                                };
+                                if metadata::is_valid_field_name(&name) {
+                                    self.start_edit(name, false);
+                                    return;
+                                }
+                                self.status = Some(format!("Invalid field name: {name:?}"));
+                                Mode::AddField { input, choice, menu }
+                            }
+                        }
+                    }
                 }
-            },
+            }
             Mode::EditValue { field, mixed, mut input } => match input.handle_key(key) {
                 InputResult::Continue => Mode::EditValue { field, mixed, input },
                 InputResult::Cancel => Mode::Normal,
@@ -476,30 +549,39 @@ impl App {
                 self.clamp_tag_cursor();
             }
             KeyCode::Enter if self.focus == Focus::Files => self.focus = Focus::Tags,
-            KeyCode::Enter | KeyCode::Char('e') => {
+            KeyCode::Enter | KeyCode::Char('e') if self.focus == Focus::Tags => {
                 if let Some(row) = self.current_row() {
                     self.start_edit(row.name, false);
                 }
             }
-            KeyCode::Char('E') => {
+            KeyCode::Char('E') if self.focus == Focus::Tags => {
                 if let Some(row) = self.current_row() {
                     self.start_edit(row.name, true);
                 }
             }
             KeyCode::Char('a') | KeyCode::Char('+') => {
                 if !self.files.is_empty() {
-                    self.mode = Mode::AddField(Input::default());
+                    self.mode = Mode::AddField {
+                        input: Input::default(),
+                        choice: 0,
+                        menu: true,
+                    };
                 }
             }
-            KeyCode::Char('d') | KeyCode::Delete => {
+            // Removing and reverting act on the highlighted tag, so like
+            // editing they only work when the tag pane has focus.
+            KeyCode::Char('d') | KeyCode::Delete if self.focus == Focus::Tags => {
                 if let Some(row) = self.current_row() {
                     self.remove_field(&row.name);
                 }
             }
-            KeyCode::Char('u') => {
+            KeyCode::Char('u') if self.focus == Focus::Tags => {
                 if let Some(row) = self.current_row() {
                     self.revert_field(&row.name);
                 }
+            }
+            KeyCode::Char('e' | 'E' | 'd' | 'u') | KeyCode::Delete => {
+                self.status = Some("Switch to the tags (Tab) to edit them".into());
             }
             KeyCode::Char('s') => {
                 if self.modified_count() > 0 {
@@ -662,6 +744,69 @@ mod tests {
         assert_eq!(app.modified_count(), 0);
         app.commit_edit("album", false, vec![]);
         assert_eq!(app.modified_count(), 2);
+    }
+
+    #[test]
+    fn field_name_completion() {
+        let mut app = app();
+        app.files[0].metadata.set("musicbrainz_custom", vec!["x".into()]);
+        let names = app.field_completions("musicbrainz_al");
+        assert_eq!(names, ["musicbrainz_albumartistid", "musicbrainz_albumid"]);
+        assert!(app.field_completions("musicbrainz_c").contains(&"musicbrainz_custom".to_string()));
+        assert!(app.field_completions("").is_empty());
+
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let adding = |text: &str| Mode::AddField {
+            input: Input::new(text.into()),
+            choice: 0,
+            menu: true,
+        };
+
+        // Tab completes the highlighted name.
+        app.mode = adding("musicbrainz_al");
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Tab));
+        let Mode::AddField { input, .. } = &app.mode else {
+            panic!("not adding a field");
+        };
+        assert_eq!(input.text(), "musicbrainz_albumid");
+
+        // Enter picks the highlighted name and moves on to the value.
+        app.mode = adding("musicbrainz_al");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(&app.mode, Mode::EditValue { field, .. } if field == "musicbrainz_albumartistid"));
+
+        // Esc closes the menu, then Enter uses the typed name.
+        app.mode = adding("albumart");
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(&app.mode, Mode::EditValue { field, .. } if field == "albumart"));
+
+        // Esc closes the list, moving the cursor doesn't reopen it.
+        app.mode = adding("albumart");
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Left));
+        assert!(matches!(app.mode, Mode::AddField { menu: false, .. }));
+
+        // An exact match comes first.
+        app.files[0].metadata.set("comm", vec!["x".into()]);
+        assert_eq!(app.field_completions("comm")[0], "comm");
+
+        // Up wraps around, typing resets the highlight.
+        app.mode = adding("musicbrainz_al");
+        app.handle_key(key(KeyCode::Up));
+        assert!(matches!(app.mode, Mode::AddField { choice: 1, .. }));
+        app.handle_key(key(KeyCode::Char('b')));
+        assert!(matches!(app.mode, Mode::AddField { choice: 0, .. }));
+
+        // Well-known fields first.
+        assert_eq!(app.field_completions("ar")[0], "artist");
+
+        // A second Esc cancels.
+        app.mode = adding("albumart");
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(matches!(app.mode, Mode::Normal));
     }
 
     #[test]

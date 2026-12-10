@@ -3,12 +3,12 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
-use ratatui::text::Line;
-use ratatui::widgets::{Block, Clear, List, ListItem, Paragraph, Row, Table, Wrap};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Row, Table, Wrap};
 
 use super::input::Input;
 use super::{App, DiffLine, Focus, Mode, RowValue, TagRow};
-use crate::metadata;
+use crate::{metadata, tags};
 
 const HELP: &str = "space select · A all · e edit · E edit multi-line · a add · d remove · u revert · s save · q quit";
 
@@ -95,7 +95,7 @@ fn draw_tags(frame: &mut Frame, app: &mut App, area: Rect) {
     // a temporary row at the end.
     let existing_rows = rows.len();
     let editing = match &app.mode {
-        Mode::AddField(input) => {
+        Mode::AddField { input, .. } => {
             rows.push(TagRow {
                 name: input.text().to_string(),
                 value: RowValue::Same(vec![]),
@@ -192,6 +192,9 @@ fn draw_tags(frame: &mut Frame, app: &mut App, area: Rect) {
                 Cell::Value => value_x,
             };
             frame.set_cursor_position(Position::new(x + column, y));
+            if let Cell::Name = cell {
+                draw_completion_menu(frame, app, Position::new(x, y), area);
+            }
         }
         _ => app.tag_state = state,
     }
@@ -201,6 +204,72 @@ fn draw_tags(frame: &mut Frame, app: &mut App, area: Rect) {
 enum Cell {
     Name,
     Value,
+}
+
+/// Draws the completion menu for a field name being typed at `anchor` (the
+/// name cell), below it or, if there is no room, above it. It stays within
+/// `bounds` vertically.
+fn draw_completion_menu(frame: &mut Frame, app: &App, anchor: Position, bounds: Rect) {
+    let Mode::AddField {
+        input,
+        choice,
+        menu: true,
+    } = &app.mode
+    else {
+        return;
+    };
+    let names = app.field_completions(input.text());
+    if names.is_empty() {
+        return;
+    }
+
+    const MAX_ROWS: usize = 8;
+    let name_width = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
+    let items: Vec<ListItem> = names
+        .iter()
+        .map(|name| {
+            let description = tags::description(name).unwrap_or("");
+            ListItem::new(Line::from(vec![
+                Span::from(format!("{name:name_width$}")),
+                Span::from(format!("  {description}")).dark_gray(),
+            ]))
+        })
+        .collect();
+    let content_width = items.iter().map(ListItem::width).max().unwrap_or(0) as u16;
+
+    let screen = frame.area();
+    let wanted = names.len().min(MAX_ROWS) as u16 + 2;
+    let width = (content_width + 2).min(screen.width);
+    // Never cover the row being typed in: go below if it fits, else above
+    // if it fits, else on the side with more room, shortened.
+    let space_below = bounds.bottom().saturating_sub(anchor.y + 1);
+    let space_above = anchor.y.saturating_sub(bounds.y);
+    let (y, height) = if space_below >= wanted {
+        (anchor.y + 1, wanted)
+    } else if space_above >= wanted {
+        (anchor.y - wanted, wanted)
+    } else if space_below >= space_above {
+        (anchor.y + 1, space_below)
+    } else {
+        (bounds.y, space_above)
+    };
+    if height < 3 {
+        return;
+    }
+    // Align the text with the name cell, inside the border.
+    let x = anchor.x.saturating_sub(1).min(screen.right().saturating_sub(width));
+    let area = Rect::new(x, y, width, height);
+
+    let mut block = Block::bordered().border_style(Style::new().fg(Color::Cyan));
+    if names.len() > (height - 2) as usize {
+        block = block.title_bottom(format!(" {}/{} ", choice + 1, names.len()));
+    }
+    let list = List::new(items)
+        .block(block)
+        .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+    let mut state = ListState::default().with_selected(Some(*choice));
+    frame.render_widget(Clear, area);
+    frame.render_stateful_widget(list, area, &mut state);
 }
 
 /// The part of the input that fits in `width` columns, scrolled so the
@@ -215,7 +284,14 @@ fn visible_input(input: &Input, width: u16) -> (String, u16) {
 
 fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     let line = match &app.mode {
-        Mode::AddField(_) => Line::from(" Field name · Enter next · Esc cancel").dark_gray(),
+        Mode::AddField { input, menu, .. } => {
+            let open = *menu && !app.field_completions(input.text()).is_empty();
+            if open {
+                Line::from(" Enter select · Tab complete · ↑↓ choose · Esc close list").dark_gray()
+            } else {
+                Line::from(" Field name · Enter next · Esc cancel").dark_gray()
+            }
+        }
         Mode::EditValue { mixed: true, .. } => {
             Line::from(" Enter apply to all files · Esc cancel · separate values with ; · empty keeps values").dark_gray()
         }
