@@ -3,7 +3,7 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
-use ratatui::text::{Line, Span};
+use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Row, Table, Wrap};
 
 use super::input::Input;
@@ -19,13 +19,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_header(frame, app, header);
 
     let [left, right] = Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)]).areas(body);
-    let left = if app.album.is_some() {
-        let [files, matches] = Layout::vertical([Constraint::Fill(1), Constraint::Length(3)]).areas(left);
-        draw_match_line(frame, app, matches);
-        files
-    } else {
-        left
-    };
     draw_files(frame, app, left);
     draw_tags(frame, app, right);
     draw_footer(frame, app, footer);
@@ -85,19 +78,23 @@ fn draw_files(frame: &mut Frame, app: &mut App, area: Rect) {
         .map(|(i, file)| {
             let selected = if app.selected.contains(&i) { "● " } else { "  " };
             let modified = if file.is_modified() { "* ".yellow() } else { "  ".into() };
-            let mut spans = vec![selected.cyan(), modified];
-            if let Some(album) = &app.album {
-                spans.extend(track_spans(file.track.as_ref(), album.multi_disc));
+            let prefix = vec![selected.cyan(), modified];
+            match &app.album {
+                Some(album) => ListItem::new(track_item(prefix, &file.display, file.track.as_ref(), album.multi_disc)),
+                None => {
+                    let mut spans = prefix;
+                    spans.push(file.display.clone().into());
+                    ListItem::new(Line::from(spans))
+                }
             }
-            spans.push(file.display.clone().into());
-            ListItem::new(Line::from(spans))
         })
         .collect();
 
+    let name = if app.album.is_some() { "Tracks" } else { "Files" };
     let title = if app.selected.is_empty() {
-        " Files ".to_string()
+        format!(" {name} ")
     } else {
-        format!(" Files · {} selected ", app.selected.len())
+        format!(" {name} · {} selected ", app.selected.len())
     };
     let focused = app.focus == Focus::Files;
     let list = List::new(items)
@@ -106,77 +103,52 @@ fn draw_files(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_stateful_widget(list, area, &mut app.file_state);
 }
 
-/// One signal in the match line: name, values when they disagree, and a
-/// mark for whether it supports the match.
-fn signal_spans(signal: &MatchSignal) -> Vec<Span<'static>> {
-    let mark = if signal.score > 0.5 {
-        "✓".green()
-    } else if signal.score < -0.5 {
-        "✗".red()
-    } else {
-        "–".dark_gray()
-    };
-    let mut spans = vec![format!("{} ", signal.name).dark_gray()];
-    let detail = if signal.track.is_empty() || signal.track == signal.file {
-        signal.file.clone()
-    } else if signal.file.is_empty() {
-        format!("{} vs none", signal.track)
-    } else {
-        format!("{} vs {}", signal.track, signal.file)
-    };
-    // A matching title would only repeat the track name.
-    let redundant = signal.name == "title" && signal.score > 0.5;
-    if !detail.is_empty() && !redundant {
-        spans.push(format!("{detail} ").into());
+/// A signal that doesn't clearly support the match, as a short note:
+/// contradictions in red, unknowns in gray. `None` for signals that agree.
+fn signal_note(signal: &MatchSignal) -> Option<Span<'static>> {
+    if signal.score > 0.5 {
+        return None;
     }
-    spans.push(mark);
-    spans
+    let text = match signal.name.as_str() {
+        "fingerprint" => signal.file.clone(),
+        "title" if !signal.file.is_empty() => format!("title “{}”", signal.file),
+        _ if signal.file.is_empty() => format!("no {}", signal.name),
+        _ => format!("{} {} vs {}", signal.name, signal.file, signal.track),
+    };
+    Some(if signal.score < -0.5 { text.red() } else { text.dark_gray() })
 }
 
-/// The evidence for the highlighted file's match, in import mode.
-fn draw_match_line(frame: &mut Frame, app: &App, area: Rect) {
-    let block = Block::bordered().border_style(Style::new().dark_gray()).title(" Match ");
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let Some(file) = app.files.get(app.cursor()) else { return };
-    let line = match &file.track {
+/// A file in import mode: the release track it was matched to with the
+/// match quality, then the file and anything that doesn't fit.
+fn track_item(prefix: Vec<Span<'static>>, display: &str, track: Option<&TrackLabel>, multi_disc: bool) -> Text<'static> {
+    let mut first = prefix;
+    let mut second = vec!["       ← ".dark_gray(), display.to_string().into()];
+    match track {
         Some(track) => {
-            let mut spans = vec![" ".into()];
-            for (i, signal) in track.signals.iter().enumerate() {
-                if i > 0 {
-                    spans.push(" · ".dark_gray());
-                }
-                spans.extend(signal_spans(signal));
+            let number = if multi_disc {
+                format!("{}-{:02}", track.disc, track.position)
+            } else {
+                format!("{:>2}", track.position)
+            };
+            let dots: String = (1..=3).map(|i| if i <= track.quality { '●' } else { '○' }).collect();
+            first.push(format!("{number} ").into());
+            first.push(match track.quality {
+                3 => dots.green(),
+                2 => dots.yellow(),
+                _ => dots.red(),
+            });
+            first.push(format!(" {}", track.title).into());
+            for note in track.signals.iter().filter_map(signal_note) {
+                second.push(" · ".dark_gray());
+                second.push(note);
             }
-            Line::from(spans)
         }
-        None => Line::from(" No track on this release fits this file.").yellow(),
-    };
-    frame.render_widget(Paragraph::new(line).wrap(Wrap { trim: false }), inner);
-}
-
-/// The release track of a file in import mode: number, title and match
-/// quality, or a marker for an unmatched file.
-fn track_spans(track: Option<&TrackLabel>, multi_disc: bool) -> Vec<Span<'static>> {
-    let Some(track) = track else {
-        return vec!["   ?  unmatched  ".yellow(), "← ".dark_gray()];
-    };
-    let number = if multi_disc {
-        format!("{}-{:02}", track.disc, track.position)
-    } else {
-        format!("{:>2}", track.position)
-    };
-    let dots: String = (1..=3).map(|i| if i <= track.quality { '●' } else { '○' }).collect();
-    let dots = match track.quality {
-        3 => dots.green(),
-        2 => dots.yellow(),
-        _ => dots.red(),
-    };
-    vec![
-        format!("{number} {} ", track.title).into(),
-        dots,
-        " ← ".dark_gray(),
-    ]
+        None => {
+            first.push(" ?  unmatched".yellow());
+            second.push(" · no track on this release fits".yellow());
+        }
+    }
+    Text::from(vec![Line::from(first), Line::from(second)])
 }
 
 fn draw_tags(frame: &mut Frame, app: &mut App, area: Rect) {
