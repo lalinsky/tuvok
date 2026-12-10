@@ -262,7 +262,7 @@ impl App {
         let mut saved = 0;
         let mut errors = Vec::new();
         for file in self.files.iter_mut().filter(|f| f.is_modified()) {
-            match formats::save(&file.path, file.format, &file.metadata) {
+            match formats::save(&file.path, file.format, &file.original, &file.metadata) {
                 Ok(()) => {
                     file.original = file.metadata.clone();
                     saved += 1;

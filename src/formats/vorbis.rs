@@ -41,7 +41,11 @@ pub fn from_items<'a>(items: impl Iterator<Item = (&'a str, &'a str)> + Clone) -
             "performer" | "comment" => {
                 // "PERFORMER=Joe Barr (Piano)" => "performer:Piano=Joe Barr"
                 let (rest, description) = split_description(&value);
-                let name = format!("{key}:{description}");
+                let name = if description.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{key}:{description}")
+                };
                 value = rest.to_string();
                 name
             }
@@ -202,7 +206,7 @@ mod tests {
         ]);
         assert_eq!(values(&m, "performer:Piano"), ["Joe Barr"]);
         assert_eq!(values(&m, "performer:lead (and backing) vocals"), ["Jane"]);
-        assert_eq!(values(&m, "performer:"), ["Nobody"]);
+        assert_eq!(values(&m, "performer"), ["Nobody"]);
 
         let items = to_items(&m);
         assert!(items.contains(&("PERFORMER".into(), "Joe Barr (Piano)".into())));
