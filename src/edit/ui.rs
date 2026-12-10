@@ -3,11 +3,11 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
-use ratatui::text::{Line, Span, Text};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Row, Table, Wrap};
 
 use super::input::Input;
-use super::{App, DiffLine, Focus, MatchSignal, MissingTrack, Mode, RowValue, TagRow, TrackLabel};
+use super::{App, DiffLine, Focus, MissingTrack, Mode, RowValue, TagRow, TrackLabel};
 use crate::{metadata, tags};
 
 const HELP: &str = "space select · A all · e edit · E edit multi-line · a add · d remove · u revert · s save · q quit";
@@ -122,38 +122,59 @@ fn draw_files(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_stateful_widget(list, area, &mut app.file_state);
 }
 
-/// The track list in import mode: two lines per row, files and missing
-/// tracks mixed. The cursor moves over files only, so scrolling is done here
-/// to also bring missing tracks at the end into view.
+fn track_number(disc: u32, position: u32, multi_disc: bool) -> String {
+    if multi_disc {
+        format!("{disc}-{position:02}")
+    } else {
+        format!("{position:>2}")
+    }
+}
+
+/// The track list in import mode, with the match details of the file under
+/// the cursor below it. Files and missing tracks are mixed and the cursor
+/// moves over files only, so scrolling is done here to also bring missing
+/// tracks at the end into view.
 fn draw_tracks(frame: &mut Frame, app: &mut App, area: Rect, album: &super::AlbumInfo) {
+    let [area, details] = Layout::vertical([Constraint::Fill(1), Constraint::Length(DETAILS_HEIGHT)]).areas(area);
+    draw_match_details(frame, app, details, album.multi_disc);
+
     let rows = track_rows(app, &album.missing);
+    // Pad titles so the files line up in a column, within reason.
+    let title_width = rows
+        .iter()
+        .map(|row| match row {
+            TrackRow::File(i) => app.files[*i].track.as_ref().map_or(9, |t| t.title.chars().count()),
+            TrackRow::Missing(m) => m.title.chars().count(),
+        })
+        .max()
+        .unwrap_or(0)
+        .min(area.width as usize / 2);
     let cursor = app.cursor();
     let selected = rows.iter().position(|r| matches!(r, TrackRow::File(i) if *i == cursor)).unwrap_or(0);
     let items: Vec<ListItem> = rows
         .iter()
         .map(|row| match row {
-            TrackRow::File(i) => ListItem::new(track_item(
+            TrackRow::File(i) => ListItem::new(track_line(
                 file_prefix(app, *i),
                 &app.files[*i].display,
                 app.files[*i].track.as_ref(),
                 album.multi_disc,
+                title_width,
             )),
-            TrackRow::Missing(m) => {
-                let number = if album.multi_disc {
-                    format!("{}-{:02}", m.disc, m.position)
-                } else {
-                    format!("{:>2}", m.position)
-                };
-                ListItem::new(Text::from(vec![
-                    Line::from(format!("    {number} ─── {}", m.title)).dark_gray(),
-                    Line::from("       ← missing").yellow(),
-                ]))
-            }
+            TrackRow::Missing(m) => ListItem::new(Line::from(vec![
+                format!(
+                    "    {} ─── {}",
+                    track_number(m.disc, m.position, album.multi_disc),
+                    pad(&m.title, title_width)
+                )
+                .dark_gray(),
+                "  ← ".dark_gray(),
+                "missing".yellow(),
+            ])),
         })
         .collect();
 
-    // Every row is two lines high.
-    let visible = (area.height.saturating_sub(2) / 2).max(1) as usize;
+    let visible = (area.height.saturating_sub(2)).max(1) as usize;
     let mut offset = app.list_offset.min(selected);
     if selected >= offset + visible {
         offset = selected + 1 - visible;
@@ -179,52 +200,85 @@ fn files_title(app: &App, name: &str) -> String {
     }
 }
 
-/// A signal that doesn't clearly support the match, as a short note:
-/// contradictions in red, unknowns in gray. `None` for signals that agree.
-fn signal_note(signal: &MatchSignal) -> Option<Span<'static>> {
-    if signal.score > 0.5 {
-        return None;
+/// A file in import mode: the release track it was matched to, the match
+/// quality, then the file.
+/// Pads or cuts text to `width` characters.
+fn pad(text: &str, width: usize) -> String {
+    let len = text.chars().count();
+    if len > width {
+        let cut: String = text.chars().take(width.saturating_sub(1)).collect();
+        format!("{cut}…")
+    } else {
+        format!("{text}{}", " ".repeat(width - len))
     }
-    let text = match signal.name.as_str() {
-        "fingerprint" => signal.file.clone(),
-        "title" if !signal.file.is_empty() => format!("title “{}”", signal.file),
-        _ if signal.file.is_empty() => format!("no {}", signal.name),
-        _ => format!("{} {} vs {}", signal.name, signal.file, signal.track),
-    };
-    Some(if signal.score < -0.5 { text.red() } else { text.dark_gray() })
 }
 
-/// A file in import mode: the release track it was matched to with the
-/// match quality, then the file and anything that doesn't fit.
-fn track_item(prefix: Vec<Span<'static>>, display: &str, track: Option<&TrackLabel>, multi_disc: bool) -> Text<'static> {
-    let mut first = prefix;
-    let mut second = vec!["       ← ".dark_gray(), display.to_string().into()];
+fn track_line(
+    prefix: Vec<Span<'static>>,
+    display: &str,
+    track: Option<&TrackLabel>,
+    multi_disc: bool,
+    title_width: usize,
+) -> Line<'static> {
+    let mut spans = prefix;
     match track {
         Some(track) => {
-            let number = if multi_disc {
-                format!("{}-{:02}", track.disc, track.position)
-            } else {
-                format!("{:>2}", track.position)
-            };
             let dots: String = (1..=3).map(|i| if i <= track.quality { '●' } else { '○' }).collect();
-            first.push(format!("{number} ").into());
-            first.push(match track.quality {
+            spans.push(format!("{} ", track_number(track.disc, track.position, multi_disc)).into());
+            spans.push(match track.quality {
                 3 => dots.green(),
                 2 => dots.yellow(),
                 _ => dots.red(),
             });
-            first.push(format!(" {}", track.title).into());
-            for note in track.signals.iter().filter_map(signal_note) {
-                second.push(" · ".dark_gray());
-                second.push(note);
-            }
+            spans.push(format!(" {}", pad(&track.title, title_width)).into());
         }
-        None => {
-            first.push(" ?  unmatched".yellow());
-            second.push(" · no track on this release fits".yellow());
-        }
+        None => spans.push(format!(" ?  {}", pad("unmatched", title_width)).yellow()),
     }
-    Text::from(vec![Line::from(first), Line::from(second)])
+    spans.push("  ← ".dark_gray());
+    spans.push(display.to_string().into());
+    Line::from(spans)
+}
+
+/// One signal per line, plus the borders.
+const DETAILS_HEIGHT: u16 = 7;
+
+/// The evidence for the match of the file under the cursor: each signal
+/// with the track and file values and whether it supports the match.
+fn draw_match_details(frame: &mut Frame, app: &App, area: Rect, multi_disc: bool) {
+    let Some(file) = app.files.get(app.cursor()) else { return };
+    let title = match &file.track {
+        Some(t) => format!(" Match · {} {} ", track_number(t.disc, t.position, multi_disc).trim(), t.title),
+        None => " Match ".to_string(),
+    };
+    let block = Block::bordered().border_style(Style::new().dark_gray()).title(title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let Some(track) = &file.track else {
+        frame.render_widget(Line::from(" No track on this release fits this file.").yellow(), inner);
+        return;
+    };
+    let width = inner.width.saturating_sub(18) as usize / 2;
+    let lines: Vec<Line> = track
+        .signals
+        .iter()
+        .map(|signal| {
+            let mark = if signal.score > 0.5 {
+                "✓".green()
+            } else if signal.score < -0.5 {
+                "✗".red()
+            } else {
+                "–".dark_gray()
+            };
+            let file_value = if signal.file.is_empty() { "–".to_string() } else { signal.file.clone() };
+            Line::from(vec![
+                format!(" {:<14}", signal.name).dark_gray(),
+                format!("{} ", pad(&signal.track, width)).into(),
+                format!("{} ", pad(&file_value, width)).into(),
+                mark,
+            ])
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn draw_tags(frame: &mut Frame, app: &mut App, area: Rect) {
