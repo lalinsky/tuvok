@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Row, Table, Wrap};
 
 use super::input::Input;
-use super::{App, DiffLine, Focus, Mode, RowValue, TagRow};
+use super::{App, DiffLine, Focus, MatchSignal, Mode, RowValue, TagRow, TrackLabel};
 use crate::{metadata, tags};
 
 const HELP: &str = "space select · A all · e edit · E edit multi-line · a add · d remove · u revert · s save · q quit";
@@ -19,6 +19,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_header(frame, app, header);
 
     let [left, right] = Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)]).areas(body);
+    let left = if app.album.is_some() {
+        let [files, matches] = Layout::vertical([Constraint::Fill(1), Constraint::Length(3)]).areas(left);
+        draw_match_line(frame, app, matches);
+        files
+    } else {
+        left
+    };
     draw_files(frame, app, left);
     draw_tags(frame, app, right);
     draw_footer(frame, app, footer);
@@ -47,10 +54,23 @@ fn highlight_style(focused: bool) -> Style {
 
 fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     let modified = app.modified_count();
-    let mut spans = vec![
-        " tuvok edit".bold(),
-        format!(" · {} files", app.files.len()).into(),
-    ];
+    let mut spans = match &app.album {
+        Some(album) => {
+            let mut spans = vec![" tuvok import · ".bold(), album.title.clone().into()];
+            if !album.missing.is_empty() {
+                spans.push(format!(" · {} missing", album.missing.len()).yellow());
+            }
+            let unmatched = app.files.iter().filter(|f| f.track.is_none()).count();
+            if unmatched > 0 {
+                spans.push(format!(" · {unmatched} unmatched").yellow());
+            }
+            if !album.warnings.is_empty() {
+                spans.push(format!(" · {} warnings", album.warnings.len()).red());
+            }
+            spans
+        }
+        None => vec![" tuvok edit".bold(), format!(" · {} files", app.files.len()).into()],
+    };
     if modified > 0 {
         spans.push(format!(" · {modified} modified").yellow());
     }
@@ -65,7 +85,12 @@ fn draw_files(frame: &mut Frame, app: &mut App, area: Rect) {
         .map(|(i, file)| {
             let selected = if app.selected.contains(&i) { "● " } else { "  " };
             let modified = if file.is_modified() { "* ".yellow() } else { "  ".into() };
-            ListItem::new(Line::from(vec![selected.cyan(), modified, file.display.clone().into()]))
+            let mut spans = vec![selected.cyan(), modified];
+            if let Some(album) = &app.album {
+                spans.extend(track_spans(file.track.as_ref(), album.multi_disc));
+            }
+            spans.push(file.display.clone().into());
+            ListItem::new(Line::from(spans))
         })
         .collect();
 
@@ -79,6 +104,79 @@ fn draw_files(frame: &mut Frame, app: &mut App, area: Rect) {
         .block(pane_block(title, focused))
         .highlight_style(highlight_style(focused));
     frame.render_stateful_widget(list, area, &mut app.file_state);
+}
+
+/// One signal in the match line: name, values when they disagree, and a
+/// mark for whether it supports the match.
+fn signal_spans(signal: &MatchSignal) -> Vec<Span<'static>> {
+    let mark = if signal.score > 0.5 {
+        "✓".green()
+    } else if signal.score < -0.5 {
+        "✗".red()
+    } else {
+        "–".dark_gray()
+    };
+    let mut spans = vec![format!("{} ", signal.name).dark_gray()];
+    let detail = if signal.track.is_empty() || signal.track == signal.file {
+        signal.file.clone()
+    } else if signal.file.is_empty() {
+        format!("{} vs none", signal.track)
+    } else {
+        format!("{} vs {}", signal.track, signal.file)
+    };
+    // A matching title would only repeat the track name.
+    let redundant = signal.name == "title" && signal.score > 0.5;
+    if !detail.is_empty() && !redundant {
+        spans.push(format!("{detail} ").into());
+    }
+    spans.push(mark);
+    spans
+}
+
+/// The evidence for the highlighted file's match, in import mode.
+fn draw_match_line(frame: &mut Frame, app: &App, area: Rect) {
+    let block = Block::bordered().border_style(Style::new().dark_gray()).title(" Match ");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let Some(file) = app.files.get(app.cursor()) else { return };
+    let line = match &file.track {
+        Some(track) => {
+            let mut spans = vec![" ".into()];
+            for (i, signal) in track.signals.iter().enumerate() {
+                if i > 0 {
+                    spans.push(" · ".dark_gray());
+                }
+                spans.extend(signal_spans(signal));
+            }
+            Line::from(spans)
+        }
+        None => Line::from(" No track on this release fits this file.").yellow(),
+    };
+    frame.render_widget(Paragraph::new(line).wrap(Wrap { trim: false }), inner);
+}
+
+/// The release track of a file in import mode: number, title and match
+/// quality, or a marker for an unmatched file.
+fn track_spans(track: Option<&TrackLabel>, multi_disc: bool) -> Vec<Span<'static>> {
+    let Some(track) = track else {
+        return vec!["   ?  unmatched  ".yellow(), "← ".dark_gray()];
+    };
+    let number = if multi_disc {
+        format!("{}-{:02}", track.disc, track.position)
+    } else {
+        format!("{:>2}", track.position)
+    };
+    let dots: String = (1..=3).map(|i| if i <= track.quality { '●' } else { '○' }).collect();
+    let dots = match track.quality {
+        3 => dots.green(),
+        2 => dots.yellow(),
+        _ => dots.red(),
+    };
+    vec![
+        format!("{number} {} ", track.title).into(),
+        dots,
+        " ← ".dark_gray(),
+    ]
 }
 
 fn draw_tags(frame: &mut Frame, app: &mut App, area: Rect) {

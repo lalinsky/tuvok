@@ -26,6 +26,44 @@ pub struct FileEntry {
     pub original: Metadata,
     /// Tags with the user's changes.
     pub metadata: Metadata,
+    /// The release track this file was matched to, in import mode.
+    pub track: Option<TrackLabel>,
+}
+
+/// A release track shown next to a file in import mode.
+#[derive(Debug, Clone)]
+pub struct TrackLabel {
+    pub disc: u32,
+    pub position: u32,
+    pub title: String,
+    /// Match quality, 1 to 3.
+    pub quality: u8,
+    /// The evidence behind the match, for the match line.
+    pub signals: Vec<MatchSignal>,
+}
+
+/// One piece of evidence for a file matching a track.
+#[derive(Debug, Clone)]
+pub struct MatchSignal {
+    /// Short label, e.g. "length".
+    pub name: String,
+    /// Track and file values, shown when they differ.
+    pub track: String,
+    pub file: String,
+    /// Positive supports the match, negative contradicts it, 0 is unknown.
+    pub score: f64,
+}
+
+/// The release being imported, shown in the header.
+#[derive(Debug, Clone, Default)]
+pub struct AlbumInfo {
+    pub title: String,
+    /// Release tracks with no file, as "disc-position title".
+    pub missing: Vec<String>,
+    /// Whether the release has more than one disc.
+    pub multi_disc: bool,
+    /// Problems found while importing, e.g. files fpcalc couldn't read.
+    pub warnings: Vec<String>,
 }
 
 impl FileEntry {
@@ -74,6 +112,8 @@ pub enum Mode {
 
 pub struct App {
     pub files: Vec<FileEntry>,
+    /// Set in import mode.
+    pub album: Option<AlbumInfo>,
     pub selected: BTreeSet<usize>,
     pub focus: Focus,
     pub mode: Mode,
@@ -103,6 +143,7 @@ pub fn load_files(paths: &[PathBuf]) -> (Vec<FileEntry>, Vec<String>) {
                     format,
                     original: metadata.clone(),
                     metadata,
+                    track: None,
                 });
             }
             Err(err) => errors.push(format!("{}: {err:#}", path.display())),
@@ -128,10 +169,20 @@ fn common_dir(paths: &[PathBuf]) -> PathBuf {
 }
 
 pub fn run(files: Vec<FileEntry>, skipped: usize) -> Result<()> {
+    run_album(files, None, skipped)
+}
+
+/// Runs the editor, with the release shown in the header in import mode.
+pub fn run_album(files: Vec<FileEntry>, album: Option<AlbumInfo>, skipped: usize) -> Result<()> {
     let mut app = App::new(files);
     if skipped > 0 {
         app.status = Some(format!("Skipped {skipped} file(s) that could not be loaded"));
     }
+    if let Some(warning) = album.as_ref().and_then(|a| a.warnings.first()) {
+        let more = album.as_ref().map_or(0, |a| a.warnings.len() - 1);
+        app.status = Some(if more > 0 { format!("{warning} (and {more} more)") } else { warning.clone() });
+    }
+    app.album = album;
     let mut terminal = ratatui::init();
     let result = app.run(&mut terminal);
     ratatui::restore();
@@ -142,6 +193,7 @@ impl App {
     pub fn new(files: Vec<FileEntry>) -> Self {
         Self {
             files,
+            album: None,
             selected: BTreeSet::new(),
             focus: Focus::Files,
             mode: Mode::Normal,
@@ -652,6 +704,7 @@ mod tests {
             format: Format::Flac,
             original: metadata.clone(),
             metadata,
+            track: None,
         }
     }
 

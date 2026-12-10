@@ -1,5 +1,6 @@
 mod edit;
 mod formats;
+mod import;
 mod metadata;
 mod tags;
 
@@ -18,6 +19,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Match an album against MusicBrainz and tag it
+    Import {
+        /// Audio files or directories (searched recursively), all one album
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// Use this MusicBrainz release (URL or MBID) instead of searching
+        #[arg(long)]
+        release: Option<String>,
+    },
     /// Edit tags by hand
     Edit {
         /// Audio files or directories (searched recursively)
@@ -51,17 +61,26 @@ fn collect_files(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+fn collect_all(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for path in paths {
+        collect_files(path, &mut files)?;
+    }
+    if files.is_empty() {
+        bail!("no audio files found");
+    }
+    Ok(files)
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        Command::Import { paths, release } => {
+            let files = collect_all(&paths)?;
+            import::run(&files, release.as_deref())?;
+        }
         Command::Edit { paths } => {
-            let mut files = Vec::new();
-            for path in &paths {
-                collect_files(path, &mut files)?;
-            }
-            if files.is_empty() {
-                bail!("no audio files found");
-            }
+            let files = collect_all(&paths)?;
             let (entries, errors) = edit::load_files(&files);
             if entries.is_empty() {
                 for error in &errors {

@@ -1,0 +1,123 @@
+//! Fingerprinting with `fpcalc` and lookups on AcoustID.
+
+use std::path::Path;
+use std::process::Command;
+use std::thread;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+
+/// tuvok's AcoustID application key.
+const CLIENT_KEY: &str = "z1gCfU6jlG";
+const LOOKUP_URL: &str = "https://api.acoustid.org/v2/lookup";
+/// Fingerprints per lookup request.
+const BATCH_SIZE: usize = 10;
+/// AcoustID allows 3 requests per second.
+const REQUEST_INTERVAL: Duration = Duration::from_millis(350);
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Fingerprint {
+    pub duration: f64,
+    pub fingerprint: String,
+}
+
+/// Runs `fpcalc` on a file.
+pub fn fingerprint(path: &Path) -> Result<Fingerprint> {
+    let output = Command::new("fpcalc")
+        .arg("-json")
+        .arg(path)
+        .output()
+        .context("cannot run fpcalc (is Chromaprint installed?)")?;
+    if !output.status.success() {
+        bail!("fpcalc failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    serde_json::from_slice(&output.stdout).context("cannot parse fpcalc output")
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Recording {
+    pub id: String,
+    #[serde(default)]
+    pub releases: Vec<Release>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Release {
+    pub id: String,
+    #[serde(default)]
+    pub track_count: Option<u32>,
+}
+
+/// One AcoustID match for a fingerprint.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Match {
+    pub score: f64,
+    #[serde(default)]
+    pub recordings: Vec<Recording>,
+}
+
+#[derive(Deserialize)]
+struct Response {
+    status: String,
+    #[serde(default)]
+    error: Option<ErrorInfo>,
+    #[serde(default)]
+    fingerprints: Vec<FingerprintResults>,
+}
+
+#[derive(Deserialize)]
+struct ErrorInfo {
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct FingerprintResults {
+    index: usize,
+    #[serde(default)]
+    results: Vec<Match>,
+}
+
+/// Looks up fingerprints, returning the matches for each one in order.
+/// `progress` is called with the number of fingerprints looked up so far.
+pub fn lookup(
+    agent: &ureq::Agent,
+    fingerprints: &[Fingerprint],
+    mut progress: impl FnMut(usize),
+) -> Result<Vec<Vec<Match>>> {
+    let mut matches = vec![Vec::new(); fingerprints.len()];
+    for (batch, chunk) in fingerprints.chunks(BATCH_SIZE).enumerate() {
+        if batch > 0 {
+            thread::sleep(REQUEST_INTERVAL);
+        }
+        let mut form: Vec<(String, String)> = vec![
+            ("client".into(), CLIENT_KEY.into()),
+            ("meta".into(), "recordings releases".into()),
+            ("format".into(), "json".into()),
+            ("batch".into(), "1".into()),
+        ];
+        for (i, fp) in chunk.iter().enumerate() {
+            form.push((format!("duration.{i}"), (fp.duration.round() as u64).to_string()));
+            form.push((format!("fingerprint.{i}"), fp.fingerprint.clone()));
+        }
+        let response: Response = agent
+            .post(LOOKUP_URL)
+            .send_form(form.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .context("AcoustID lookup failed")?
+            .body_mut()
+            .read_json()
+            .context("cannot parse AcoustID response")?;
+        if response.status != "ok" {
+            let message = response.error.map_or_else(|| "unknown error".into(), |e| e.message);
+            bail!("AcoustID lookup failed: {message}");
+        }
+        let offset = batch * BATCH_SIZE;
+        for result in response.fingerprints {
+            if let Some(slot) = matches.get_mut(offset + result.index) {
+                *slot = result.results;
+            }
+        }
+        progress((offset + chunk.len()).min(fingerprints.len()));
+    }
+    Ok(matches)
+}
