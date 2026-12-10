@@ -1,0 +1,63 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(version, about = "Album-oriented music tagger")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Edit tags by hand
+    Edit {
+        /// Audio files or directories (searched recursively)
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
+}
+
+const AUDIO_EXTENSIONS: &[&str] = &["flac", "ogg", "oga", "opus", "mp3", "m4a", "mp4"];
+
+fn is_audio_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| AUDIO_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+fn collect_files(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    let metadata = fs::metadata(path).with_context(|| format!("cannot access {}", path.display()))?;
+    if metadata.is_dir() {
+        let mut entries = fs::read_dir(path)
+            .with_context(|| format!("cannot read directory {}", path.display()))?
+            .map(|entry| entry.map(|e| e.path()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        entries.sort();
+        for entry in entries {
+            collect_files(&entry, files)?;
+        }
+    } else if is_audio_file(path) {
+        files.push(path.to_path_buf());
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Edit { paths } => {
+            let mut files = Vec::new();
+            for path in &paths {
+                collect_files(path, &mut files)?;
+            }
+            for file in &files {
+                println!("{}", file.display());
+            }
+        }
+    }
+    Ok(())
+}
