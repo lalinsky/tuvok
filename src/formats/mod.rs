@@ -1,16 +1,18 @@
 //! Reading and writing tags in the native formats.
 
 pub mod id3;
+pub mod mp4;
 pub mod vorbis;
 
 use std::fs::File;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use lofty::config::{ParseOptions, WriteOptions};
+use lofty::config::{ParseOptions, ParsingMode, WriteOptions};
 use lofty::file::{AudioFile, FileType};
 use lofty::flac::FlacFile;
 use lofty::id3::v2::Id3v2Tag;
+use lofty::mp4::Mp4File;
 use lofty::mpeg::MpegFile;
 use lofty::ogg::tag::VorbisComments;
 use lofty::ogg::{OpusFile, VorbisFile};
@@ -24,6 +26,7 @@ pub enum Format {
     OggVorbis,
     Opus,
     Mp3,
+    Mp4,
 }
 
 impl Format {
@@ -33,6 +36,7 @@ impl Format {
             Format::OggVorbis => "Ogg Vorbis",
             Format::Opus => "Opus",
             Format::Mp3 => "MP3",
+            Format::Mp4 => "MP4",
         }
     }
 }
@@ -45,6 +49,7 @@ pub fn detect(path: &Path) -> Result<Format> {
         Some(FileType::Vorbis) => Ok(Format::OggVorbis),
         Some(FileType::Opus) => Ok(Format::Opus),
         Some(FileType::Mpeg) => Ok(Format::Mp3),
+        Some(FileType::Mp4) => Ok(Format::Mp4),
         Some(other) => bail!("{other:?} files are not supported yet"),
         None => bail!("unknown file type"),
     }
@@ -54,6 +59,7 @@ pub fn load(path: &Path) -> Result<(Format, Metadata)> {
     let format = detect(path)?;
     let metadata = match format {
         Format::Mp3 => load_mp3(path),
+        Format::Mp4 => load_mp4(path),
         _ => with_vorbis_comments(path, format, |tag| {
             Ok(tag.map(|tag| vorbis::from_items(tag.items())).unwrap_or_default())
         }),
@@ -67,6 +73,7 @@ pub fn load(path: &Path) -> Result<(Format, Metadata)> {
 pub fn save(path: &Path, format: Format, original: &Metadata, metadata: &Metadata) -> Result<()> {
     match format {
         Format::Mp3 => save_mp3(path, original, metadata),
+        Format::Mp4 => save_mp4(path, original, metadata),
         _ => save_vorbis(path, format, metadata),
     }
     .with_context(|| format!("cannot write {}", path.display()))
@@ -102,6 +109,31 @@ fn save_mp3(path: &Path, original: &Metadata, metadata: &Metadata) -> Result<()>
     Ok(())
 }
 
+/// Atoms lofty can't parse would be dropped on saving, so they fail
+/// loading instead. Implicit conversions would turn `gnre` into `©gen`.
+fn mp4_parse_options() -> ParseOptions {
+    parse_options().parsing_mode(ParsingMode::Strict)
+}
+
+fn load_mp4(path: &Path) -> Result<Metadata> {
+    let mut file = File::open(path)?;
+    let mp4 = Mp4File::read_from(&mut file, mp4_parse_options())?;
+    Ok(mp4.ilst().map(mp4::from_ilst).unwrap_or_default())
+}
+
+/// Updates the `ilst` atom. Atoms outside the mapping are kept.
+fn save_mp4(path: &Path, original: &Metadata, metadata: &Metadata) -> Result<()> {
+    let mut file = File::open(path)?;
+    let mut m4a = Mp4File::read_from(&mut file, mp4_parse_options())?;
+    drop(file);
+    let mut ilst = m4a.ilst().cloned().unwrap_or_default();
+    mp4::update_ilst(&mut ilst, original, metadata)?;
+    mp4::fix_utf16(&mut ilst)?;
+    m4a.set_ilst(ilst);
+    m4a.save_to_path(path, write_options())?;
+    Ok(())
+}
+
 fn parse_options() -> ParseOptions {
     ParseOptions::new().implicit_conversions(false)
 }
@@ -120,7 +152,7 @@ fn with_vorbis_comments<T>(
         Format::Flac => f(FlacFile::read_from(&mut file, parse_options())?.vorbis_comments()),
         Format::OggVorbis => f(Some(VorbisFile::read_from(&mut file, parse_options())?.vorbis_comments())),
         Format::Opus => f(Some(OpusFile::read_from(&mut file, parse_options())?.vorbis_comments())),
-        Format::Mp3 => unreachable!("not a Vorbis comment format"),
+        Format::Mp3 | Format::Mp4 => unreachable!("not a Vorbis comment format"),
     }
 }
 
@@ -164,7 +196,7 @@ fn save_vorbis(path: &Path, format: Format, metadata: &Metadata) -> Result<()> {
             drop(file);
             opus.save_to_path(path, write_options())?;
         }
-        Format::Mp3 => unreachable!("not a Vorbis comment format"),
+        Format::Mp3 | Format::Mp4 => unreachable!("not a Vorbis comment format"),
     }
     Ok(())
 }
@@ -261,6 +293,61 @@ mod tests {
             assert!(tag.iter().any(|f| f.id_str() == id), "{id} missing");
         }
         assert_eq!(tag.original_version(), lofty::id3::v2::Id3v2Version::V4);
+    }
+
+    #[test]
+    fn round_trip_mp4() {
+        let (_dir, path) = copy_fixture("test.m4a");
+
+        let (format, mut metadata) = load(&path).unwrap();
+        let original = metadata.clone();
+        assert_eq!(format, Format::Mp4);
+        assert_eq!(values(&metadata, "title"), ["Airbag"]);
+        assert_eq!(values(&metadata, "artists"), ["A", "B"]);
+        assert_eq!(values(&metadata, "tracknumber"), ["1"]);
+        assert_eq!(values(&metadata, "totaltracks"), ["12"]);
+        assert_eq!(values(&metadata, "discnumber"), ["1"]);
+        assert_eq!(values(&metadata, "totaldiscs"), ["1"]);
+        assert_eq!(values(&metadata, "bpm"), ["120"]);
+        assert_eq!(values(&metadata, "compilation"), ["0"]);
+        assert_eq!(values(&metadata, "date"), ["1997-05-21"]);
+        assert_eq!(values(&metadata, "lyrics"), ["Line one\nLine two"]);
+        assert_eq!(values(&metadata, "musicbrainz_albumid"), ["album-id"]);
+        assert_eq!(values(&metadata, "replaygain_track_gain"), ["-1.00 dB"]);
+        assert_eq!(values(&metadata, "customkey"), ["custom"]);
+
+        metadata.set("title", vec!["Paranoid Android".into()]);
+        metadata.set("genre", vec!["Rock".into(), "Alternative".into()]);
+        metadata.set("tracknumber", vec!["2".into()]);
+        metadata.set("bpm", vec!["90".into()]);
+        metadata.set("customkey", vec!["changed".into()]);
+        metadata.remove("artists");
+        save(&path, format, &original, &metadata).unwrap();
+
+        let (_, reloaded) = load(&path).unwrap();
+        assert_eq!(reloaded, metadata);
+
+        // Atoms outside the mapping are kept, and freeform names keep their case.
+        let mut file = File::open(&path).unwrap();
+        let mp4 = Mp4File::read_from(&mut file, mp4_parse_options()).unwrap();
+        let ilst = mp4.ilst().unwrap();
+        assert_eq!(ilst.pictures().map(|p| p.count()), Some(1));
+        let freeform: Vec<String> = ilst
+            .into_iter()
+            .filter_map(|a| match a.ident() {
+                lofty::mp4::AtomIdent::Freeform { mean, name } => Some(format!("{mean}:{name}")),
+                _ => None,
+            })
+            .collect();
+        for name in [
+            "com.example:foo",
+            "com.apple.iTunes:CUSTOMKEY",
+            "com.apple.iTunes:replaygain_track_gain",
+            "com.apple.iTunes:MusicBrainz Album Id",
+        ] {
+            assert!(freeform.iter().any(|n| n == name), "{name} missing in {freeform:?}");
+        }
+        assert!(!freeform.iter().any(|n| n.ends_with(":ARTISTS")));
     }
 
     #[test]
