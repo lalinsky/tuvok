@@ -37,8 +37,14 @@ pub struct FileEntry {
     pub base: Metadata,
     /// The release track this file was matched to, in import mode.
     pub track: Option<TrackLabel>,
+    /// For a file matched to no track, the track that fits it best, to
+    /// show why it didn't fit.
+    pub closest: Option<TrackLabel>,
     /// Whether this is a copy saving made; it's moved, not copied again.
     pub copied: bool,
+    /// The file's place in the order it was loaded in. It identifies the
+    /// file to the album source, also after saving moved it.
+    pub source: usize,
 }
 
 /// A release track shown next to a file in import mode.
@@ -112,10 +118,26 @@ pub struct AlbumUpdate {
 }
 
 pub struct FileUpdate {
-    pub path: PathBuf,
+    /// `FileEntry::source` of the file.
+    pub source: usize,
     /// The file's tags with the release's tags applied.
     pub base: Metadata,
     pub track: Option<TrackLabel>,
+    pub closest: Option<TrackLabel>,
+}
+
+/// A release track a file can be matched to, in the track picker.
+#[derive(Debug, Clone)]
+pub struct TrackChoice {
+    /// Index to pass to `AlbumSource::assign`.
+    pub index: usize,
+    /// The track, with the evidence for the file being it.
+    pub label: TrackLabel,
+    pub length: Option<f64>,
+    /// `FileEntry::source` of the file matched to it now, if any.
+    pub file: Option<usize>,
+    /// How well the file fits the track; higher is better.
+    pub score: f64,
 }
 
 /// Where import mode gets releases from. Calls may block on the network.
@@ -130,6 +152,12 @@ pub trait AlbumSource {
     /// to. Returns the candidate to switch to for a single release, `None`
     /// when several releases were added.
     fn add(&mut self, text: &str) -> Result<Option<usize>>;
+    /// The release's tracks in release order, with how well a file fits
+    /// each.
+    fn track_choices(&self, file: usize) -> Vec<TrackChoice>;
+    /// Matches a file to a track by hand, or to none. A file that was on
+    /// the track loses it.
+    fn assign(&mut self, file: usize, track: Option<usize>) -> AlbumUpdate;
 }
 
 /// Work to do after the next redraw, so the screen shows that it's happening.
@@ -283,6 +311,16 @@ pub enum Mode {
         filtering: bool,
         paste: Option<Input>,
     },
+    /// Choosing the track for a file by hand.
+    TrackPicker {
+        /// `FileEntry::source` of the file.
+        file: usize,
+        choices: Vec<TrackChoice>,
+        /// Index into `choices`; one past the end is "no track".
+        cursor: usize,
+        /// The first row shown.
+        offset: usize,
+    },
 }
 
 pub struct App {
@@ -336,7 +374,9 @@ pub fn load_files(paths: &[PathBuf]) -> (Vec<FileEntry>, Vec<String>) {
                     base: metadata.clone(),
                     metadata,
                     track: None,
+                    closest: None,
                     copied: false,
+                    source: files.len(),
                 });
             }
             Err(err) => errors.push(format!("{}: {err:#}", path.display())),
@@ -491,6 +531,49 @@ impl App {
         }
     }
 
+    /// Opens the track picker for the file under the cursor, on the track
+    /// it's matched to, or the best fitting one.
+    fn open_track_picker(&mut self) {
+        let (Some(source), Some(file)) = (self.source.as_ref(), self.files.get(self.cursor())) else { return };
+        let choices = source.track_choices(file.source);
+        let best = choices.iter().enumerate().max_by(|a, b| a.1.score.total_cmp(&b.1.score)).map(|(i, _)| i);
+        let cursor = choices.iter().position(|c| c.file == Some(file.source)).or(best).unwrap_or(0);
+        self.mode = Mode::TrackPicker { file: file.source, choices, cursor, offset: 0 };
+    }
+
+    /// Matches a file to a track, or none, keeping the cursor on it and
+    /// the selection as it was. `other` is the file that was on the track,
+    /// which gets the file's old track.
+    fn assign_track(&mut self, file: usize, track: Option<usize>, other: Option<usize>) {
+        let Some(source) = self.source.as_mut() else { return };
+        let update = source.assign(file, track);
+        let selected: Vec<usize> = self.selected.iter().map(|&i| self.files[i].source).collect();
+        self.apply_files(update);
+        self.selected = (0..self.files.len()).filter(|&i| selected.contains(&self.files[i].source)).collect();
+        if let Some(index) = self.files.iter().position(|f| f.source == file) {
+            self.file_state.select(Some(index));
+        }
+        self.clamp_tag_cursor();
+
+        let multi_disc = self.album.as_ref().is_some_and(|a| a.multi_disc);
+        let name = |t: &TrackLabel| {
+            let number = if multi_disc { format!("{}-{:02}", t.disc, t.position) } else { t.position.to_string() };
+            format!("{number} {}", t.title)
+        };
+        let find = |source: usize| self.files.iter().find(|f| f.source == source);
+        let mut text = match find(file).and_then(|f| f.track.as_ref()) {
+            Some(t) => format!("Matched to {}", name(t)),
+            None => "Matched to no track".into(),
+        };
+        if let Some(other) = other.filter(|&o| o != file).and_then(find) {
+            match &other.track {
+                Some(t) => text.push_str(&format!(" · {} moved to {}", other.display, name(t))),
+                None => text.push_str(&format!(" · {} is now unmatched", other.display)),
+            }
+        }
+        self.notice(text);
+    }
+
     fn open_picker(&mut self) {
         let Some(source) = &self.source else { return };
         let rows = source.candidates();
@@ -507,9 +590,21 @@ impl App {
 
     /// Switches to another release. The user's changes (differences from
     /// the old base) are applied over the new base.
+    /// Switches to another release's tags and tracks, keeping the user's
+    /// changes, and starts the view from the top.
     pub fn apply_update(&mut self, update: AlbumUpdate) {
+        self.apply_files(update);
+        self.selected.clear();
+        self.file_state.select(Some(0));
+        self.list_offset = 0;
+        self.clamp_tag_cursor();
+    }
+
+    /// Takes the tags and tracks of an update, keeping the user's changes.
+    /// Files are sorted by track again, so positions change.
+    fn apply_files(&mut self, update: AlbumUpdate) {
         for entry in &mut self.files {
-            let Some(file) = update.files.iter().find(|f| f.path == entry.path) else {
+            let Some(file) = update.files.iter().find(|f| f.source == entry.source) else {
                 continue;
             };
             let names: BTreeSet<String> = entry.base.names().chain(entry.metadata.names()).map(String::from).collect();
@@ -525,13 +620,10 @@ impl App {
             entry.base = file.base.clone();
             entry.metadata = metadata;
             entry.track = file.track.clone();
+            entry.closest = file.closest.clone();
         }
         sort_by_track(&mut self.files);
         self.album = Some(update.album);
-        self.selected.clear();
-        self.file_state.select(Some(0));
-        self.list_offset = 0;
-        self.clamp_tag_cursor();
     }
 
     pub fn cursor(&self) -> usize {
@@ -997,6 +1089,26 @@ impl App {
                 filtering,
                 paste,
             } => self.handle_picker_key(key, rows, choice, filter, filtering, paste),
+            Mode::TrackPicker { file, choices, cursor, offset } => {
+                // The last row is "no track".
+                let last = choices.len();
+                let cursor = match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => return,
+                    KeyCode::Enter => {
+                        let choice = choices.get(cursor);
+                        self.assign_track(file, choice.map(|c| c.index), choice.and_then(|c| c.file));
+                        return;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => (cursor + 1).min(last),
+                    KeyCode::Up | KeyCode::Char('k') => cursor.saturating_sub(1),
+                    KeyCode::PageDown => (cursor + 10).min(last),
+                    KeyCode::PageUp => cursor.saturating_sub(10),
+                    KeyCode::Home | KeyCode::Char('g') => 0,
+                    KeyCode::End | KeyCode::Char('G') => last,
+                    _ => cursor,
+                };
+                Mode::TrackPicker { file, choices, cursor, offset }
+            }
         };
     }
 
@@ -1078,6 +1190,7 @@ impl App {
                 self.mode = Mode::Warnings;
             }
             KeyCode::Char('r') if self.source.is_some() => self.open_picker(),
+            KeyCode::Char('m') if self.source.is_some() && self.focus == Focus::Files => self.open_track_picker(),
             KeyCode::Char('o') if self.album.is_some() => {
                 let url = self.album.as_ref().map(|a| a.url.clone()).unwrap_or_default();
                 match open_in_browser(&url) {
@@ -1242,7 +1355,9 @@ mod tests {
             base: metadata.clone(),
             metadata,
             track: None,
+            closest: None,
             copied: false,
+            source: 0,
         }
     }
 
@@ -1364,8 +1479,8 @@ mod tests {
 
         // Tab completes the highlighted name.
         app.mode = adding("musicbrainz_al");
-        app.handle_key(key(KeyCode::Down));
-        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(KeyEvent::from(KeyCode::Down));
+        app.handle_key(KeyEvent::from(KeyCode::Tab));
         let Mode::AddField { input, .. } = &app.mode else {
             panic!("not adding a field");
         };
@@ -1373,19 +1488,19 @@ mod tests {
 
         // Enter picks the highlighted name and moves on to the value.
         app.mode = adding("musicbrainz_al");
-        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
         assert!(matches!(&app.mode, Mode::EditValue { field, .. } if field == "musicbrainz_albumartistid"));
 
         // Esc closes the menu, then Enter uses the typed name.
         app.mode = adding("albumart");
-        app.handle_key(key(KeyCode::Esc));
-        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
         assert!(matches!(&app.mode, Mode::EditValue { field, .. } if field == "albumart"));
 
         // Esc closes the list, moving the cursor doesn't reopen it.
         app.mode = adding("albumart");
-        app.handle_key(key(KeyCode::Esc));
-        app.handle_key(key(KeyCode::Left));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        app.handle_key(KeyEvent::from(KeyCode::Left));
         assert!(matches!(app.mode, Mode::AddField { menu: false, .. }));
 
         // An exact match comes first.
@@ -1394,7 +1509,7 @@ mod tests {
 
         // Up wraps around, typing resets the highlight.
         app.mode = adding("musicbrainz_al");
-        app.handle_key(key(KeyCode::Up));
+        app.handle_key(KeyEvent::from(KeyCode::Up));
         assert!(matches!(app.mode, Mode::AddField { choice: 1, .. }));
         app.handle_key(key(KeyCode::Char('b')));
         assert!(matches!(app.mode, Mode::AddField { choice: 0, .. }));
@@ -1404,8 +1519,8 @@ mod tests {
 
         // A second Esc cancels.
         app.mode = adding("albumart");
-        app.handle_key(key(KeyCode::Esc));
-        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
         assert!(matches!(app.mode, Mode::Normal));
     }
 
@@ -1429,9 +1544,10 @@ mod tests {
         app.apply_update(AlbumUpdate {
             album: AlbumInfo::default(),
             files: vec![FileUpdate {
-                path: PathBuf::from("1.flac"),
+                source: 0,
                 base: base.clone(),
                 track: None,
+                closest: None,
             }],
         });
         let file = &app.files[0];
@@ -1456,7 +1572,7 @@ mod tests {
         base.set("album", vec!["Release B".into()]);
         app.apply_update(AlbumUpdate {
             album: AlbumInfo::default(),
-            files: vec![FileUpdate { path: PathBuf::from("1.flac"), base, track: None }],
+            files: vec![FileUpdate { source: 0, base, track: None, closest: None }],
         });
         assert_eq!(app.files[0].metadata.get("album"), Some(&["Mine".to_string()][..]));
     }
@@ -1502,5 +1618,129 @@ mod tests {
         app.handle_key(KeyEvent::from(KeyCode::Char('X')));
         app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
         assert_eq!(app.files[0].metadata.get("title"), Some(&["One".to_string(), "X".to_string()][..]));
+    }
+
+    /// Three tracks; file `f` is on track `on[f]`. Tags are the track title.
+    struct FakeSource {
+        on: Vec<Option<usize>>,
+    }
+
+    impl FakeSource {
+        fn label(t: usize) -> TrackLabel {
+            TrackLabel { disc: 1, position: t as u32 + 1, title: format!("T{}", t + 1), quality: 3, signals: vec![] }
+        }
+
+        fn update(&self) -> AlbumUpdate {
+            let files = self
+                .on
+                .iter()
+                .enumerate()
+                .map(|(f, t)| {
+                    let mut base = Metadata::new();
+                    if let Some(t) = t {
+                        base.set("title", vec![format!("T{}", t + 1)]);
+                    }
+                    FileUpdate { source: f, base, track: t.map(Self::label), closest: None }
+                })
+                .collect();
+            AlbumUpdate { album: AlbumInfo::default(), files }
+        }
+    }
+
+    impl AlbumSource for FakeSource {
+        fn candidates(&self) -> Vec<CandidateRow> {
+            vec![]
+        }
+        fn current(&self) -> usize {
+            0
+        }
+        fn select(&mut self, _: usize) -> Result<AlbumUpdate> {
+            Ok(self.update())
+        }
+        fn add(&mut self, _: &str) -> Result<Option<usize>> {
+            Ok(None)
+        }
+        fn track_choices(&self, _: usize) -> Vec<TrackChoice> {
+            (0..3)
+                .map(|t| TrackChoice {
+                    index: t,
+                    label: Self::label(t),
+                    length: None,
+                    file: self.on.iter().position(|&o| o == Some(t)),
+                    score: if t == 1 { 5.0 } else { 0.0 },
+                })
+                .collect()
+        }
+        fn assign(&mut self, file: usize, track: Option<usize>) -> AlbumUpdate {
+            let old = self.on[file];
+            if let Some(other) = self.on.iter().position(|&o| o.is_some() && o == track) {
+                self.on[other] = old;
+            }
+            self.on[file] = track;
+            self.update()
+        }
+    }
+
+    /// Files loaded as a, b, c, on tracks 3, 1 and none.
+    fn album_app() -> App {
+        let mut files: Vec<FileEntry> = ["a.flac", "b.flac", "c.flac"].iter().map(|n| entry(n, &[])).collect();
+        for (i, f) in files.iter_mut().enumerate() {
+            f.source = i;
+        }
+        let source = FakeSource { on: vec![Some(2), Some(0), None] };
+        let update = source.update();
+        let mut app = App::new(files);
+        app.source = Some(Box::new(source));
+        app.apply_update(update);
+        app
+    }
+
+    fn order(app: &App) -> Vec<&str> {
+        app.files.iter().map(|f| f.display.as_str()).collect()
+    }
+
+    #[test]
+    fn updates_follow_files_not_positions() {
+        let app = album_app();
+        // Sorted by track: b (1), a (3), then the unmatched c.
+        assert_eq!(order(&app), ["b.flac", "a.flac", "c.flac"]);
+        assert_eq!(app.files[0].metadata.get("title"), Some(&["T1".to_string()][..]));
+        assert_eq!(app.files[1].metadata.get("title"), Some(&["T3".to_string()][..]));
+    }
+
+    #[test]
+    fn matching_by_hand_swaps_tracks() {
+        let mut app = album_app();
+        app.file_state.select(Some(1)); // a, on track 3
+        app.selected.insert(2); // c
+        app.handle_key(KeyEvent::from(KeyCode::Char('m')));
+        let Mode::TrackPicker { cursor, .. } = &app.mode else { panic!("no picker") };
+        assert_eq!(*cursor, 2);
+        // a takes track 1, and b gets track 3.
+        app.handle_key(KeyEvent::from(KeyCode::Home));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(order(&app), ["a.flac", "b.flac", "c.flac"]);
+        assert_eq!(app.files[1].metadata.get("title"), Some(&["T3".to_string()][..]));
+        // The cursor follows a, the selection stays on c.
+        assert_eq!(app.cursor(), 0);
+        assert_eq!(app.selected, BTreeSet::from([2]));
+        assert_eq!(app.status.as_ref().unwrap().text, "Matched to 1 T1 · b.flac moved to 3 T3");
+
+        // No track: the last row. Esc leaves things as they are.
+        app.handle_key(KeyEvent::from(KeyCode::Char('m')));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(order(&app), ["a.flac", "b.flac", "c.flac"]);
+        app.handle_key(KeyEvent::from(KeyCode::Char('m')));
+        app.handle_key(KeyEvent::from(KeyCode::End));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(order(&app), ["b.flac", "a.flac", "c.flac"]);
+        assert!(app.files[1].track.is_none());
+        assert_eq!(app.cursor(), 1);
+
+        // An unmatched file starts on the track it fits best.
+        app.handle_key(KeyEvent::from(KeyCode::Char('m')));
+        let Mode::TrackPicker { cursor, .. } = &app.mode else { panic!("no picker") };
+        assert_eq!(*cursor, 1);
     }
 }

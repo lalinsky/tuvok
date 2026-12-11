@@ -22,7 +22,7 @@ use anyhow::{Result, bail};
 
 use crate::edit::{
     self, AlbumInfo, AlbumSource, AlbumUpdate, CandidateRow, FileEntry, FileUpdate, MatchSignal, MatchValue, MissingTrack,
-    TrackLabel,
+    TrackChoice, TrackLabel,
 };
 use crate::config::Config;
 use crate::metadata::Metadata;
@@ -238,7 +238,6 @@ pub fn run(config: &Config, paths: &[PathBuf], release: Option<&str>) -> Result<
     let summaries = acoustid_releases(&found);
     let mut source = ImportSource {
         client: musicbrainz::Client::new(agent),
-        paths: entries.iter().map(|e| e.path.clone()).collect(),
         originals: entries.iter().map(|e| e.original.clone()).collect(),
         infos,
         candidates: ids
@@ -297,10 +296,11 @@ pub fn run(config: &Config, paths: &[PathBuf], release: Option<&str>) -> Result<
 
     let update = source.select(best)?;
     for entry in &mut entries {
-        if let Some(file) = update.files.iter().find(|f| f.path == entry.path) {
+        if let Some(file) = update.files.iter().find(|f| f.source == entry.source) {
             entry.base = file.base.clone();
             entry.metadata = file.base.clone();
             entry.track = file.track.clone();
+            entry.closest = file.closest.clone();
         }
     }
     edit::sort_by_track(&mut entries);
@@ -338,6 +338,8 @@ fn acoustid_releases(matches: &[Vec<acoustid::Match>]) -> HashMap<String, acoust
 struct Scored {
     release: Release,
     tracks: Vec<TrackInfo>,
+    /// Whether the tracks are on more than one disc, as matching sees it.
+    multi_disc: bool,
     assignment: Assignment,
 }
 
@@ -353,7 +355,6 @@ struct Candidate {
 /// The candidate releases for the album, for the release picker.
 struct ImportSource {
     client: musicbrainz::Client,
-    paths: Vec<PathBuf>,
     /// The files' tags as loaded.
     originals: Vec<Metadata>,
     infos: Vec<FileInfo>,
@@ -365,9 +366,10 @@ struct ImportSource {
 impl ImportSource {
     fn score(&self, release: Release) -> Scored {
         let tracks = matching::tracks(&release);
+        let multi_disc = matching::is_multi_disc(&tracks);
         let mut assignment = matching::assign(&self.infos, &tracks);
         assignment.score += matching::existing_release_score(&self.infos, &release.id);
-        Scored { release, tracks, assignment }
+        Scored { release, tracks, multi_disc, assignment }
     }
 
     /// Fetches and scores a candidate, unless that's done already.
@@ -409,52 +411,69 @@ impl ImportSource {
         self.candidates.len() - 1
     }
 
+    /// A track as shown for a file: its number and title, and the
+    /// evidence for the file being it. Also returns the pair score.
+    fn label(&self, file: usize, track: &TrackInfo, multi_disc: bool) -> (TrackLabel, f64) {
+        let info = &self.infos[file];
+        let signals = matching::pair_signals(info, track, multi_disc);
+        let score: f64 = signals.iter().map(|s| s.score).sum();
+        let signals = signals
+            .into_iter()
+            .map(|s| MatchSignal {
+                name: signal_name(s.kind).to_string(),
+                value: match s.kind {
+                    matching::SignalKind::Fingerprint | matching::SignalKind::RecordingId => MatchValue::Note(s.file),
+                    matching::SignalKind::Length => MatchValue::Length {
+                        track: track.length,
+                        file: info.duration,
+                    },
+                    matching::SignalKind::Number | matching::SignalKind::Title => {
+                        MatchValue::Text { track: s.track, file: s.file }
+                    }
+                },
+                score: s.score,
+            })
+            .collect();
+        let label = TrackLabel {
+            disc: track.disc,
+            position: track.position,
+            title: track.title.clone(),
+            quality: matching::quality(score),
+            signals,
+        };
+        (label, score)
+    }
+
     /// The tags and track of each file, and the album, for a fetched candidate.
     fn update(&self, index: usize) -> AlbumUpdate {
-        let Scored { release, tracks, assignment } =
+        let Scored { release, tracks, multi_disc, assignment } =
             self.candidates[index].fetched.as_ref().expect("candidate is fetched");
-        let multi_disc = release.media.len() > 1;
+        let multi_disc = *multi_disc;
         let mut files = Vec::new();
         for (i, matched) in assignment.files.iter().enumerate() {
             let mut base = self.originals[i].clone();
             let mut track_label = None;
-            if let Some((t, score)) = *matched {
+            let mut closest = None;
+            if let Some((t, _)) = *matched {
                 let track = &tracks[t];
                 let medium = &release.media[track.medium];
                 let tags = mbtags::track_metadata(release, medium, &medium.tracks[track.track]);
                 mbtags::apply(&mut base, &tags);
                 remove_unwanted(&mut base);
-                let signals = matching::pair_signals(&self.infos[i], track, multi_disc)
-                    .into_iter()
-                    .map(|s| MatchSignal {
-                        name: signal_name(s.kind).to_string(),
-                        value: match s.kind {
-                            matching::SignalKind::Fingerprint | matching::SignalKind::RecordingId => {
-                                MatchValue::Note(s.file)
-                            }
-                            matching::SignalKind::Length => MatchValue::Length {
-                                track: track.length,
-                                file: self.infos[i].duration,
-                            },
-                            matching::SignalKind::Number | matching::SignalKind::Title => {
-                                MatchValue::Text { track: s.track, file: s.file }
-                            }
-                        },
-                        score: s.score,
-                    })
-                    .collect();
-                track_label = Some(TrackLabel {
-                    disc: track.disc,
-                    position: track.position,
-                    title: track.title.clone(),
-                    quality: matching::quality(score),
-                    signals,
-                });
+                track_label = Some(self.label(i, track, multi_disc).0);
+            } else {
+                // Why no track fit: the evidence for the best one.
+                closest = tracks
+                    .iter()
+                    .map(|t| self.label(i, t, multi_disc))
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(label, _)| label);
             }
             files.push(FileUpdate {
-                path: self.paths[i].clone(),
+                source: i,
                 base,
                 track: track_label,
+                closest,
             });
         }
         let album = AlbumInfo {
@@ -483,7 +502,7 @@ impl ImportSource {
             error: candidate.error.clone(),
             ..Default::default()
         };
-        if let Some(Scored { release, tracks, assignment }) = &candidate.fetched {
+        if let Some(Scored { release, tracks, assignment, .. }) = &candidate.fetched {
             let diffs: Vec<f64> = assignment
                 .files
                 .iter()
@@ -538,6 +557,36 @@ impl AlbumSource for ImportSource {
         self.fetch(index)?;
         self.current = index;
         Ok(self.update(index))
+    }
+
+    fn track_choices(&self, file: usize) -> Vec<TrackChoice> {
+        let Some(Scored { tracks, multi_disc, assignment, .. }) = &self.candidates[self.current].fetched else {
+            return Vec::new();
+        };
+        tracks
+            .iter()
+            .enumerate()
+            .map(|(t, track)| {
+                let (label, score) = self.label(file, track, *multi_disc);
+                TrackChoice {
+                    index: t,
+                    label,
+                    length: track.length,
+                    file: assignment.files.iter().position(|m| m.is_some_and(|(j, _)| j == t)),
+                    score,
+                }
+            })
+            .collect()
+    }
+
+    fn assign(&mut self, file: usize, track: Option<usize>) -> AlbumUpdate {
+        let current = self.current;
+        let infos = &self.infos;
+        if let Some(Scored { tracks, multi_disc, assignment, .. }) = &mut self.candidates[current].fetched {
+            let score = |f: usize, t: usize| matching::pair_score(&infos[f], &tracks[t], *multi_disc);
+            assignment.set(file, track, tracks.len(), score);
+        }
+        self.update(current)
     }
 
     fn add(&mut self, text: &str) -> Result<Option<usize>> {

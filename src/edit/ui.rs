@@ -28,6 +28,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Mode::ConfirmQuit => draw_confirm_quit(frame, app),
         Mode::Warnings => draw_warnings(frame, app),
         Mode::Picker { .. } => draw_picker(frame, app),
+        Mode::TrackPicker { .. } => draw_track_picker(frame, app),
         Mode::EditText { .. } => draw_text_editor(frame, app),
         _ => {}
     }
@@ -174,8 +175,8 @@ fn track_number(disc: u32, position: u32, multi_disc: bool) -> String {
 /// moves over files only, so scrolling is done here to also bring missing
 /// tracks at the end into view.
 fn draw_tracks(frame: &mut Frame, app: &mut App, area: Rect, album: &super::AlbumInfo) {
-    let [area, details] = Layout::vertical([Constraint::Fill(1), Constraint::Length(DETAILS_HEIGHT)]).areas(area);
-    draw_match_details(frame, app, details);
+    let [area, details] = Layout::vertical([Constraint::Fill(1), Constraint::Length(details_height(app))]).areas(area);
+    draw_match_details(frame, app, details, album.multi_disc);
 
     let rows = track_rows(app, &album.missing);
     // Pad titles so the files line up in a column, within reason.
@@ -260,41 +261,81 @@ fn track_line(
     title_width: usize,
 ) -> Line<'static> {
     let mut spans = prefix;
-    match track {
-        Some(track) => {
-            let dots: String = (1..=3).map(|i| if i <= track.quality { '●' } else { '○' }).collect();
-            spans.push(format!("{} ", track_number(track.disc, track.position, multi_disc)).into());
-            spans.push(match track.quality {
-                3 => dots.green(),
-                2 => dots.yellow(),
-                _ => dots.red(),
-            });
-            spans.push(format!(" {}", pad(&track.title, title_width)).into());
-        }
-        None => spans.push(format!(" ?  {}", pad("unmatched", title_width)).yellow()),
-    }
+    spans.extend(track_spans(track, multi_disc, title_width));
     spans.push("  ← ".dark_gray());
     spans.push(display.to_string().into());
     Line::from(spans)
 }
 
-/// One signal per line, plus the borders.
-const DETAILS_HEIGHT: u16 = 7;
+/// A track's number, match quality and title, or "unmatched".
+fn track_spans(track: Option<&TrackLabel>, multi_disc: bool, title_width: usize) -> Vec<Span<'static>> {
+    match track {
+        Some(track) => {
+            let dots: String = (1..=3).map(|i| if i <= track.quality { '●' } else { '○' }).collect();
+            vec![
+                format!("{} ", track_number(track.disc, track.position, multi_disc)).into(),
+                match track.quality {
+                    3 => dots.green(),
+                    2 => dots.yellow(),
+                    _ => dots.red(),
+                },
+                format!(" {}", pad(&track.title, title_width)).into(),
+            ]
+        }
+        None => vec![format!(" ?  {}", pad("unmatched", title_width)).yellow()],
+    }
+}
+
+/// The height of the match details: the most lines any file needs, so the
+/// pane doesn't jump as the cursor moves, plus the borders.
+fn details_height(app: &App) -> u16 {
+    let lines = app
+        .files
+        .iter()
+        .map(|f| match (&f.track, &f.closest) {
+            (Some(track), _) => track.signals.len(),
+            (None, Some(closest)) => closest.signals.len() + 1,
+            (None, None) => 1,
+        })
+        .max()
+        .unwrap_or(1);
+    lines as u16 + 2
+}
 
 /// The evidence for the match of the file under the cursor, one signal
-/// per line: whether it supports the match, and what was compared.
-fn draw_match_details(frame: &mut Frame, app: &App, area: Rect) {
+/// per line: whether it supports the match, and what was compared. For an
+/// unmatched file, the evidence for the track that fits it best.
+fn draw_match_details(frame: &mut Frame, app: &App, area: Rect, multi_disc: bool) {
     let Some(file) = app.files.get(app.cursor()) else { return };
     let block = Block::bordered()
         .border_style(Style::new().dark_gray())
         .title(format!(" Match · {} ", file.display));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let Some(track) = &file.track else {
-        frame.render_widget(Line::from(" No track on this release fits this file.").yellow(), inner);
-        return;
+    let lines = match (&file.track, &file.closest) {
+        (Some(track), _) => signal_lines(track),
+        (None, Some(closest)) => {
+            let number = track_number(closest.disc, closest.position, multi_disc);
+            let holder = app.files.iter().find(|f| {
+                f.track.as_ref().is_some_and(|t| (t.disc, t.position) == (closest.disc, closest.position))
+            });
+            let mut first = vec![" Not matched · closest ".yellow(), format!("{} {}", number.trim(), closest.title).into()];
+            match holder {
+                Some(holder) => first.push(format!("  on {}", holder.display).dark_gray()),
+                None => first.push("  m to match".dark_gray()),
+            }
+            let mut lines = vec![Line::from(first)];
+            lines.extend(signal_lines(closest));
+            lines
+        }
+        (None, None) => vec![Line::from(" No track on this release fits this file.").yellow()],
     };
-    let lines: Vec<Line> = track
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// The evidence for a file being a track, one signal per line.
+fn signal_lines(track: &TrackLabel) -> Vec<Line<'static>> {
+    track
         .signals
         .iter()
         .map(|signal| {
@@ -309,8 +350,7 @@ fn draw_match_details(frame: &mut Frame, app: &App, area: Rect) {
             spans.extend(match_value(&signal.value, signal.score > 0.0));
             Line::from(spans)
         })
-        .collect();
-    frame.render_widget(Paragraph::new(lines), inner);
+        .collect()
 }
 
 /// A compared value: the track's, with how the file differs. A difference
@@ -622,7 +662,7 @@ fn help(app: &App) -> String {
     };
     // The release keys are listed with the tracks, though they work anywhere.
     if app.album.is_some() && app.focus == Focus::Files {
-        keys.extend(["r release", "o open release"]);
+        keys.extend(["m match", "r release", "o open release"]);
         if app.album.as_ref().is_some_and(|a| !a.warnings.is_empty()) {
             keys.push("w warnings");
         }
@@ -881,6 +921,63 @@ fn draw_picker(frame: &mut Frame, app: &App) {
         let line = Line::from(vec![bottom.clone().cyan(), text.into()]);
         frame.render_widget(line, Rect::new(inner.x, y, inner.width, 1));
         frame.set_cursor_position(Position::new(inner.x + bottom.chars().count() as u16 + cursor, y));
+    }
+}
+
+/// The release's tracks to match a file to, in release order, with the
+/// evidence for the one under the cursor below.
+fn draw_track_picker(frame: &mut Frame, app: &mut App) {
+    let multi_disc = app.album.as_ref().is_some_and(|a| a.multi_disc);
+    let Mode::TrackPicker { file, choices, cursor, offset } = &app.mode else { return };
+    let display = |source: usize| app.files.iter().find(|f| f.source == source).map(|f| f.display.clone());
+
+    // The evidence keeps its height, also on "no track", so the list
+    // doesn't jump; on a small screen the list keeps at least 3 rows.
+    let details_height = choices.iter().map(|c| c.label.signals.len()).max().unwrap_or(0) as u16 + 1;
+    let rows = choices.len() as u16 + 1;
+    let area = frame.area();
+    let popup = centered(
+        area,
+        area.width.saturating_sub(4).min(120),
+        (rows + details_height + 2).min(area.height.saturating_sub(4)),
+    );
+    frame.render_widget(Clear, popup);
+    let block = Block::bordered()
+        .title(format!(" Match {} to ", display(*file).unwrap_or_default()))
+        .title_bottom(" Enter match · Esc cancel · G no track ")
+        .border_style(Style::new().fg(Color::Cyan));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    let [list_area, details_area] =
+        Layout::vertical([Constraint::Min(3), Constraint::Length(details_height)]).areas(inner);
+
+    let title_width = choices.iter().map(|c| c.label.title.chars().count()).max().unwrap_or(0).min(50);
+    let mut items: Vec<ListItem> = choices
+        .iter()
+        .map(|choice| {
+            let mut spans = vec![" ".into()];
+            spans.extend(track_spans(Some(&choice.label), multi_disc, title_width));
+            let length = choice.length.map(crate::format_length).unwrap_or_default();
+            spans.push(format!("  {length:>5}").dark_gray());
+            match choice.file {
+                Some(f) if f == *file => spans.push("  ← this file".cyan()),
+                Some(f) => spans.push(format!("  ← {}", display(f).unwrap_or_default()).dark_gray()),
+                None => {}
+            }
+            ListItem::new(Line::from(spans))
+        })
+        .collect();
+    items.push(ListItem::new(Line::from("    no track").dark_gray()));
+    let list = List::new(items).highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+    let mut state = ListState::default().with_offset(*offset).with_selected(Some(*cursor));
+
+    let mut lines = vec![Line::from("─".repeat(details_area.width as usize)).dark_gray()];
+    lines.extend(choices.get(*cursor).map(|c| signal_lines(&c.label)).unwrap_or_default());
+    frame.render_widget(Paragraph::new(lines), details_area);
+
+    frame.render_stateful_widget(list, list_area, &mut state);
+    if let Mode::TrackPicker { offset, .. } = &mut app.mode {
+        *offset = state.offset();
     }
 }
 

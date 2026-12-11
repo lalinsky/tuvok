@@ -385,7 +385,9 @@ mod tests {
             base: metadata.clone(),
             metadata,
             track: None,
+            closest: None,
             copied: false,
+            source: 0,
         }
     }
 

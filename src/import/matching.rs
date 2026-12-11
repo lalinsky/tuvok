@@ -254,9 +254,34 @@ pub struct Assignment {
     pub score: f64,
 }
 
+impl Assignment {
+    /// Matches a file to a track, or to none, as the user chose. A file
+    /// that was on the track gets the file's old one in exchange, so
+    /// fixing two swapped files is one step. `score` gives the pair score
+    /// of a file and a track. The release score stays: it says how well
+    /// the release fits, and is for comparing releases.
+    pub fn set(&mut self, file: usize, track: Option<usize>, track_count: usize, score: impl Fn(usize, usize) -> f64) {
+        let old = self.files[file].map(|(t, _)| t);
+        if let Some(t) = track
+            && let Some(other) = (0..self.files.len()).find(|&j| j != file && self.files[j].is_some_and(|(k, _)| k == t))
+        {
+            self.files[other] = old.map(|o| (o, score(other, o)));
+        }
+        self.files[file] = track.map(|t| (t, score(file, t)));
+        self.missing = (0..track_count)
+            .filter(|&t| !self.files.iter().any(|m| m.is_some_and(|(j, _)| j == t)))
+            .collect();
+    }
+}
+
+/// Whether the tracks are on more than one disc.
+pub fn is_multi_disc(tracks: &[TrackInfo]) -> bool {
+    tracks.iter().any(|t| t.disc != tracks[0].disc)
+}
+
 /// Assigns files to tracks one-to-one, maximizing the total score.
 pub fn assign(files: &[FileInfo], tracks: &[TrackInfo]) -> Assignment {
-    let multi_disc = tracks.iter().any(|t| t.disc != tracks[0].disc);
+    let multi_disc = is_multi_disc(tracks);
     let scores: Vec<Vec<f64>> = files
         .iter()
         .map(|f| tracks.iter().map(|t| pair_score(f, t, multi_disc)).collect())
@@ -483,6 +508,25 @@ mod tests {
         ];
         let files = vec![FileInfo::default(), FileInfo::default()];
         assert_eq!(candidate_releases(&files, &matches), ["album", "single"]);
+    }
+
+    #[test]
+    fn manual_matches() {
+        let score = |f: usize, t: usize| (10 * f + t) as f64;
+        let mut a = Assignment { files: vec![Some((0, 0.0)), None, Some((1, 0.0))], missing: vec![2], score: 3.0 };
+        // Two files swap tracks.
+        a.set(0, Some(1), 3, score);
+        assert_eq!(a.files, [Some((1, 1.0)), None, Some((0, 20.0))]);
+        assert_eq!(a.missing, [2]);
+        // An unmatched file takes a track; the file on it is left with none.
+        a.set(1, Some(0), 3, score);
+        assert_eq!(a.files, [Some((1, 1.0)), Some((0, 10.0)), None]);
+        a.set(1, Some(2), 3, score);
+        assert_eq!(a.missing, [0]);
+        a.set(1, None, 3, score);
+        assert_eq!(a.files, [Some((1, 1.0)), None, None]);
+        assert_eq!(a.missing, [0, 2]);
+        assert_eq!(a.score, 3.0);
     }
 
     #[test]
