@@ -144,8 +144,9 @@ pub struct TrackChoice {
 pub trait AlbumSource {
     /// The candidates, best first.
     fn candidates(&self) -> Vec<CandidateRow>;
-    /// The index of the release in use.
-    fn current(&self) -> usize;
+    /// The index of the release in use; `None` until one is chosen, when
+    /// importing without AcoustID.
+    fn current(&self) -> Option<usize>;
     /// Switches to a candidate, fetching it if needed.
     fn select(&mut self, index: usize) -> Result<AlbumUpdate>;
     /// Adds the release or release group a MusicBrainz URL or MBID points
@@ -302,7 +303,9 @@ pub enum Mode {
         /// First line shown, kept by the drawing code.
         offset: usize,
     },
-    ConfirmQuit,
+    /// Asking before quitting: `saving` files saving would change, and
+    /// `ignored` unmatched files with edits that saving leaves out.
+    ConfirmQuit { saving: usize, ignored: usize },
     /// Showing the import warnings.
     Warnings,
     /// Showing all keys, scrolled down by `offset` lines when they don't
@@ -316,6 +319,13 @@ pub enum Mode {
         filter: Input,
         filtering: bool,
         paste: Option<Input>,
+    },
+    /// Asking for the release, when import has none: AcoustID wasn't used
+    /// or found nothing.
+    AskRelease {
+        input: Input,
+        /// Why the last release given couldn't be used.
+        error: Option<String>,
     },
     /// Choosing the track for a file by hand.
     TrackPicker {
@@ -351,6 +361,8 @@ pub struct App {
     source_root: PathBuf,
     pending: Option<Pending>,
     quit: bool,
+    /// Why import has no release, shown when asking for one.
+    no_release_reason: String,
 }
 
 /// Loads the files. Returns the loaded entries and errors for files that
@@ -409,7 +421,7 @@ fn common_dir(paths: &[PathBuf]) -> PathBuf {
 
 /// Runs the editor in edit mode, which leaves files where they are.
 pub fn run(files: Vec<FileEntry>, skipped: usize) -> Result<()> {
-    run_album(files, None, None, None, skipped)
+    run_album(files, None, None, None, skipped, None)
 }
 
 /// Runs the editor. In import mode, `album` is shown in the header and
@@ -420,6 +432,7 @@ pub fn run_album(
     source: Option<Box<dyn AlbumSource>>,
     naming: Option<FileNaming>,
     skipped: usize,
+    no_release: Option<String>,
 ) -> Result<()> {
     let mut app = App::new(files);
     app.source = source;
@@ -436,8 +449,22 @@ pub fn run_album(
         app.message(problems.join(" · "));
     }
     app.album = album;
+    // Without a release to start with, the user is asked for one.
+    if let Some(reason) = no_release {
+        app.no_release_reason = reason;
+        app.ask_release(None);
+    }
     let mut terminal = ratatui::init();
+    // Pastes come as one event instead of a key per character. The
+    // terminal gets its normal pasting back also after a panic.
+    let _ = ratatui::crossterm::execute!(std::io::stdout(), event::EnableBracketedPaste);
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = ratatui::crossterm::execute!(std::io::stdout(), event::DisableBracketedPaste);
+        hook(info);
+    }));
     let result = app.run(&mut terminal);
+    let _ = ratatui::crossterm::execute!(std::io::stdout(), event::DisableBracketedPaste);
     ratatui::restore();
     result
 }
@@ -460,6 +487,7 @@ impl App {
             naming: None,
             pending: None,
             quit: false,
+            no_release_reason: String::new(),
         }
     }
 
@@ -493,13 +521,43 @@ impl App {
                     continue;
                 }
             }
-            if let Event::Key(key) = event::read()?
-                && key.kind == KeyEventKind::Press
-            {
-                self.handle_key(key);
+            // Everything typed or pasted since the last redraw is handled
+            // before the next one, but work that shows progress, like
+            // fetching a release, gets its redraw first.
+            loop {
+                match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => self.handle_key(key),
+                    Event::Paste(text) => self.handle_paste(&text),
+                    _ => {}
+                }
+                if self.quit || self.pending.is_some() || !event::poll(Duration::ZERO)? {
+                    break;
+                }
             }
         }
         Ok(())
+    }
+
+    /// Pasted text goes into the text being edited, if any.
+    fn handle_paste(&mut self, text: &str) {
+        match &mut self.mode {
+            Mode::AddField { input, choice, .. } => {
+                input.insert_str(text);
+                *choice = 0;
+            }
+            Mode::EditValue { input, .. } => input.insert_str(text),
+            // Terminals paste line breaks as \r, and tabs would be kept
+            // as they are; neither belongs in a tag.
+            Mode::EditText { editor, .. } => {
+                editor.insert_str(text.replace("\r\n", "\n").replace(['\r'], "\n").replace('\t', " "));
+            }
+            Mode::Picker { paste: Some(input), .. } | Mode::AskRelease { input, .. } => input.insert_str(text),
+            Mode::Picker { filter, filtering: true, choice, .. } => {
+                filter.insert_str(text);
+                *choice = 0;
+            }
+            _ => {}
+        }
     }
 
     fn run_pending(&mut self, pending: Pending) {
@@ -510,7 +568,7 @@ impl App {
         };
         match index {
             // Pasted the release already in use.
-            Ok(Some(index)) if index == source.current() => {
+            Ok(Some(index)) if Some(index) == source.current() => {
                 let title = self.album.as_ref().map(|a| a.title.clone()).unwrap_or_default();
                 self.notice(format!("Already using {title}"));
             }
@@ -519,7 +577,7 @@ impl App {
                     self.notice(format!("Switched to {}", update.album.title));
                     self.apply_update(update);
                 }
-                // Back to the picker, which now shows the failure.
+                // Back to the picker, which shows the failure.
                 Err(err) => {
                     self.message(format!("{err:#}"));
                     self.open_picker();
@@ -530,11 +588,22 @@ impl App {
                 self.status = None;
                 self.open_picker();
             }
+            // A pasted release that can't be used, while there's none yet:
+            // ask again, saying why.
+            Err(err) if !self.has_release() => {
+                self.status = None;
+                self.ask_release(Some(format!("{err:#}")));
+            }
             Err(err) => {
                 self.message(format!("{err:#}"));
                 self.open_picker();
             }
         }
+    }
+
+    /// Asks for the release, showing why the last one couldn't be used.
+    fn ask_release(&mut self, error: Option<String>) {
+        self.mode = Mode::AskRelease { input: Input::default(), error };
     }
 
     /// Opens the track picker for the file under the cursor, on the track
@@ -545,6 +614,11 @@ impl App {
         let best = choices.iter().enumerate().max_by(|a, b| a.1.score.total_cmp(&b.1.score)).map(|(i, _)| i);
         let cursor = choices.iter().position(|c| c.file == Some(file.source)).or(best).unwrap_or(0);
         self.mode = Mode::TrackPicker { file: file.source, choices, cursor, offset: 0 };
+    }
+
+    /// Whether a release is in use, in import mode.
+    pub(super) fn has_release(&self) -> bool {
+        self.source.as_ref().is_some_and(|s| s.current().is_some())
     }
 
     /// Redoes the automatic matching for the current release, keeping the
@@ -598,17 +672,20 @@ impl App {
         self.notice(text);
     }
 
+    /// Opens the release picker, asking for a release to be pasted when
+    /// there's nothing to choose from.
     fn open_picker(&mut self) {
         let Some(source) = &self.source else { return };
         let rows = source.candidates();
         let current = source.current();
-        let choice = rows.iter().position(|r| r.index == current).unwrap_or(0);
+        let choice = rows.iter().position(|r| Some(r.index) == current).unwrap_or(0);
+        let paste = rows.is_empty().then(Input::default);
         self.mode = Mode::Picker {
             rows,
             choice,
             filter: Input::default(),
             filtering: false,
-            paste: None,
+            paste,
         };
     }
 
@@ -672,8 +749,10 @@ impl App {
         }
     }
 
+    /// Files with changes saving writes; edits to unmatched files in
+    /// import mode don't count.
     pub fn modified_count(&self) -> usize {
-        self.files.iter().filter(|f| f.is_modified()).count()
+        (0..self.files.len()).filter(|&i| self.files[i].is_modified() && !self.ignored(i)).count()
     }
 
     /// Tag rows for the current targets, including fields removed by the user.
@@ -875,7 +954,11 @@ impl App {
         let plans = self.plan();
         if plans.is_empty() {
             self.mode = Mode::Normal;
-            self.notice("Nothing to save");
+            if self.ignored_edits() > 0 {
+                self.notice("Nothing to save; edits to unmatched files aren't saved");
+            } else {
+                self.notice("Nothing to save");
+            }
         } else {
             self.mode = Mode::ConfirmSave {
                 plans,
@@ -887,9 +970,11 @@ impl App {
     }
 
     fn request_quit(&mut self) {
-        // Files still to move count as unsaved too.
-        if self.modified_count() > 0 || self.has_pending_changes() {
-            self.mode = Mode::ConfirmQuit;
+        // Anything saving would do counts, and so do edits to unmatched
+        // files, which saving leaves out and quitting loses.
+        let (saving, ignored) = (self.plan().len(), self.ignored_edits());
+        if saving > 0 || ignored > 0 {
+            self.mode = Mode::ConfirmQuit { saving, ignored };
         } else {
             self.quit = true;
         }
@@ -1093,7 +1178,7 @@ impl App {
                     offset,
                 }
             }
-            Mode::ConfirmQuit => match key.code {
+            Mode::ConfirmQuit { saving, ignored } => match key.code {
                 KeyCode::Char('y') => {
                     self.quit = true;
                     Mode::Normal
@@ -1103,7 +1188,7 @@ impl App {
                     return;
                 }
                 KeyCode::Char('n') | KeyCode::Esc => Mode::Normal,
-                _ => Mode::ConfirmQuit,
+                _ => Mode::ConfirmQuit { saving, ignored },
             },
             Mode::Warnings => Mode::Normal,
             // Scrolls when it doesn't fit; drawing keeps the offset in range.
@@ -1121,6 +1206,28 @@ impl App {
                 filtering,
                 paste,
             } => self.handle_picker_key(key, rows, choice, filter, filtering, paste),
+            Mode::AskRelease { mut input, error } => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                if ctrl && key.code == KeyCode::Char('c') {
+                    self.request_quit();
+                    return;
+                }
+                // Releases from the files' tags, when there are any.
+                if key.code == KeyCode::Tab && self.source.as_ref().is_some_and(|s| !s.candidates().is_empty()) {
+                    self.open_picker();
+                    return;
+                }
+                match input.handle_key(key) {
+                    InputResult::Submit if !input.text().trim().is_empty() => {
+                        let text = input.text().trim().to_string();
+                        self.message(format!("Fetching {text}…"));
+                        self.pending = Some(Pending::Add(text));
+                        Mode::Normal
+                    }
+                    InputResult::Cancel => Mode::Normal,
+                    _ => Mode::AskRelease { input, error },
+                }
+            }
             Mode::TrackPicker { file, choices, cursor, offset } => {
                 // The last row is "no track".
                 let last = choices.len();
@@ -1201,7 +1308,7 @@ impl App {
                 let Some(row) = rows.iter().filter(|r| r.matches(filter.text())).nth(choice) else {
                     return Mode::Picker { rows, choice, filter, filtering: false, paste: None };
                 };
-                if self.source.as_ref().is_some_and(|s| s.current() == row.index) {
+                if self.source.as_ref().is_some_and(|s| s.current() == Some(row.index)) {
                     return Mode::Normal;
                 }
                 self.message(format!("Switching to {}…", row.title));
@@ -1221,11 +1328,12 @@ impl App {
             KeyCode::Char('w') if self.album.as_ref().is_some_and(|a| !a.warnings.is_empty()) => {
                 self.mode = Mode::Warnings;
             }
+            KeyCode::Char('r') if self.source.is_some() && !self.has_release() => self.ask_release(None),
             KeyCode::Char('r') if self.source.is_some() => self.open_picker(),
-            KeyCode::Char('R') if self.source.is_some() => self.rematch(),
+            KeyCode::Char('R') if self.has_release() => self.rematch(),
             KeyCode::Char('?') => self.mode = Mode::Help { offset: 0 },
-            KeyCode::Char('m') if self.source.is_some() && self.focus == Focus::Files => self.open_track_picker(),
-            KeyCode::Char('o') if self.album.is_some() => {
+            KeyCode::Char('m') if self.has_release() && self.focus == Focus::Files => self.open_track_picker(),
+            KeyCode::Char('o') if self.has_release() => {
                 let url = self.album.as_ref().map(|a| a.url.clone()).unwrap_or_default();
                 match open_in_browser(&url) {
                     Ok(()) => self.notice(format!("Opened {url}")),
@@ -1655,8 +1763,10 @@ mod tests {
     }
 
     /// Three tracks; file `f` is on track `on[f]`. Tags are the track title.
+    /// Without `release`, no release has been chosen yet.
     struct FakeSource {
         on: Vec<Option<usize>>,
+        release: bool,
     }
 
     impl FakeSource {
@@ -1685,8 +1795,8 @@ mod tests {
         fn candidates(&self) -> Vec<CandidateRow> {
             vec![]
         }
-        fn current(&self) -> usize {
-            0
+        fn current(&self) -> Option<usize> {
+            self.release.then_some(0)
         }
         fn select(&mut self, _: usize) -> Result<AlbumUpdate> {
             Ok(self.update())
@@ -1725,7 +1835,7 @@ mod tests {
         for (i, f) in files.iter_mut().enumerate() {
             f.source = i;
         }
-        let source = FakeSource { on: vec![Some(2), Some(0), None] };
+        let source = FakeSource { on: vec![Some(2), Some(0), None], release: true };
         let update = source.update();
         let mut app = App::new(files);
         app.source = Some(Box::new(source));
@@ -1789,6 +1899,68 @@ mod tests {
         assert_eq!(app.files[1].track.as_ref().map(|t| t.position), Some(3));
         assert_eq!(app.cursor(), 1);
         assert_eq!(app.selected, BTreeSet::from([2]));
+    }
+
+    #[test]
+    fn without_a_release() {
+        let files: Vec<FileEntry> = ["a.flac", "b.flac"].iter().map(|n| entry(n, &[])).collect();
+        let mut app = App::new(files);
+        app.source = Some(Box::new(FakeSource { on: vec![None, None], release: false }));
+        // Matching and the release page need a release.
+        for c in ['m', 'R', 'o'] {
+            app.handle_key(KeyEvent::from(KeyCode::Char(c)));
+            assert!(matches!(app.mode, Mode::Normal), "{c}");
+            assert!(app.status.is_none(), "{c}");
+        }
+        // r asks for one, which can be pasted in one go.
+        app.handle_key(KeyEvent::from(KeyCode::Char('r')));
+        app.handle_paste("https://musicbrainz.org/release/x\n");
+        let Mode::AskRelease { input, .. } = &app.mode else { panic!("not asking") };
+        assert_eq!(input.text(), "https://musicbrainz.org/release/x");
+        // Enter fetches it, after the screen says so.
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(app.pending, Some(Pending::Add(ref t)) if t == "https://musicbrainz.org/release/x"));
+        // Without releases from tags, Tab does nothing; Esc goes to the files.
+        app.ask_release(None);
+        app.handle_key(KeyEvent::from(KeyCode::Tab));
+        assert!(matches!(app.mode, Mode::AskRelease { .. }));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn unmatched_files_are_not_saved() {
+        // As if the matched files had been saved.
+        let saved = || {
+            let mut app = album_app();
+            for f in &mut app.files {
+                f.original = f.metadata.clone();
+            }
+            app
+        };
+        let mut app = saved();
+        app.handle_key(KeyEvent::from(KeyCode::Char('q')));
+        assert!(app.quit);
+        // c is unmatched: its changes aren't saved or counted as modified,
+        // but quitting warns that they're lost.
+        let mut app = saved();
+        app.files[2].metadata.set("title", vec!["Mine".into()]);
+        assert!(app.plan().is_empty());
+        assert_eq!(app.modified_count(), 0);
+        app.handle_key(KeyEvent::from(KeyCode::Char('q')));
+        assert!(matches!(app.mode, Mode::ConfirmQuit { saving: 0, ignored: 1 }));
+        // A file edited and then left without a track is the same.
+        let mut app = saved();
+        app.files[1].metadata.set("title", vec!["Mine".into()]);
+        app.assign_track(0, None, None);
+        app.handle_key(KeyEvent::from(KeyCode::Char('q')));
+        assert!(matches!(app.mode, Mode::ConfirmQuit { saving: 0, ignored: 1 }));
+        // A matched file's changes are saved.
+        let mut app = saved();
+        app.files[0].metadata.set("title", vec!["Mine".into()]);
+        assert_eq!(app.plan().len(), 1);
+        app.handle_key(KeyEvent::from(KeyCode::Char('q')));
+        assert!(matches!(app.mode, Mode::ConfirmQuit { saving: 1, ignored: 0 }));
     }
 
     #[test]

@@ -166,11 +166,18 @@ fn release_summary(release: &Release) -> String {
     parts.join(" · ")
 }
 
-pub fn run(config: &Config, paths: &[PathBuf], release: Option<&str>) -> Result<()> {
+/// Imports an album. Without `lookup`, the files aren't fingerprinted or
+/// looked up on AcoustID, and the release is the given one, or chosen in
+/// the release picker; files are matched to its tracks by their tags and
+/// lengths.
+pub fn run(config: &Config, paths: &[PathBuf], release: Option<&str>, lookup: bool) -> Result<()> {
     let forced_release = release.map(musicbrainz::parse_release_id).transpose()?;
 
-    if Command::new("fpcalc").arg("-version").output().is_err() {
-        bail!("cannot run fpcalc; install Chromaprint (e.g. the libchromaprint-tools package)");
+    if lookup && Command::new("fpcalc").arg("-version").output().is_err() {
+        bail!(
+            "cannot run fpcalc; install Chromaprint (e.g. the libchromaprint-tools package), \
+             or import with --no-acoustid"
+        );
     }
 
     let (mut entries, errors) = edit::load_files(paths);
@@ -181,7 +188,11 @@ pub fn run(config: &Config, paths: &[PathBuf], release: Option<&str>) -> Result<
         bail!("no files could be loaded");
     }
 
-    let (fingerprints, mut warnings) = fingerprint_all(&entries);
+    let (fingerprints, mut warnings) = if lookup {
+        fingerprint_all(&entries)
+    } else {
+        (vec![None; entries.len()], Vec::new())
+    };
     for warning in &warnings {
         eprintln!("\r\x1b[K{warning}");
     }
@@ -192,21 +203,28 @@ pub fn run(config: &Config, paths: &[PathBuf], release: Option<&str>) -> Result<
     // `None` for files that weren't looked up.
     let mut matches: Vec<Option<Vec<acoustid::Match>>> = vec![None; entries.len()];
     let fps: Vec<acoustid::Fingerprint> = known.iter().filter_map(|&i| fingerprints[i].clone()).collect();
-    match acoustid::lookup(&agent, config.acoustid.user_key.as_deref(), &fps, |n| progress(&format!("Looking up {n}/{}", fps.len()))) {
-        Ok(results) => {
-            for (&i, mut result) in known.iter().zip(results) {
-                result.retain(|m| m.score >= MIN_ACOUSTID_SCORE);
-                matches[i] = Some(result);
+    // Why there's no release to start with, if there isn't; the user is
+    // then asked for one.
+    let mut no_release = (!lookup && forced_release.is_none())
+        .then(|| "AcoustID isn't used (--no-acoustid), so tuvok needs the release from you.".to_string());
+    if lookup {
+        match acoustid::lookup(&agent, config.acoustid.user_key.as_deref(), &fps, |n| progress(&format!("Looking up {n}/{}", fps.len()))) {
+            Ok(results) => {
+                for (&i, mut result) in known.iter().zip(results) {
+                    result.retain(|m| m.score >= MIN_ACOUSTID_SCORE);
+                    matches[i] = Some(result);
+                }
             }
-        }
-        // With a given release, fingerprints are only extra evidence.
-        Err(err) if forced_release.is_some() => {
-            eprintln!("\r\x1b[K{err:#}");
-            warnings.push(format!("{err:#}"));
-        }
-        Err(err) => {
-            progress("");
-            return Err(err);
+            // With a given release, fingerprints are only extra evidence.
+            Err(err) if forced_release.is_some() => {
+                eprintln!("\r\x1b[K{err:#}");
+                warnings.push(format!("{err:#}"));
+            }
+            Err(err) => {
+                eprintln!("\r\x1b[K{err:#}");
+                warnings.push(format!("{err:#}"));
+                no_release = Some(format!("{err:#}."));
+            }
         }
     }
 
@@ -228,12 +246,8 @@ pub fn run(config: &Config, paths: &[PathBuf], release: Option<&str>) -> Result<
         ids.retain(|c| c != id);
         ids.insert(0, id.clone());
     }
-    if ids.is_empty() {
-        progress("");
-        bail!(
-            "AcoustID found no releases for these files. \
-             Pass a MusicBrainz release with --release <URL or MBID>."
-        );
+    if ids.is_empty() && no_release.is_none() {
+        no_release = Some("AcoustID found no releases for these files.".into());
     }
     let summaries = acoustid_releases(&found);
     let mut source = ImportSource {
@@ -249,14 +263,19 @@ pub fn run(config: &Config, paths: &[PathBuf], release: Option<&str>) -> Result<
                 error: None,
             })
             .collect(),
-        current: 0,
+        current: None,
         warnings,
     };
 
     // Fetch the best candidates and score each by matching files to tracks.
     // A candidate that can't be fetched is replaced by the next one. Others
     // are fetched when chosen in the release picker.
-    let limit = if forced_release.is_some() { 1 } else { MAX_CANDIDATES };
+    // Without AcoustID, releases from the files' tags are only suggested.
+    let limit = match (forced_release.is_some(), no_release.is_some()) {
+        (true, _) => 1,
+        (false, false) => MAX_CANDIDATES,
+        (false, true) => 0,
+    };
     let mut fetched = 0;
     for i in 0..source.candidates.len().min(2 * MAX_CANDIDATES) {
         if fetched == limit {
@@ -290,11 +309,14 @@ pub fn run(config: &Config, paths: &[PathBuf], release: Option<&str>) -> Result<
             s.tracks.len()
         );
     }
-    let Some(&(best, _)) = scored.first() else {
-        bail!("could not fetch any candidate release from MusicBrainz");
+    let update = match scored.first() {
+        Some(&(best, _)) => source.select(best)?,
+        // The user is asked for the release.
+        None => {
+            no_release.get_or_insert_with(|| "None of the releases found could be fetched from MusicBrainz.".into());
+            source.no_release()
+        }
     };
-
-    let update = source.select(best)?;
     for entry in &mut entries {
         if let Some(file) = update.files.iter().find(|f| f.source == entry.source) {
             entry.base = file.base.clone();
@@ -304,7 +326,7 @@ pub fn run(config: &Config, paths: &[PathBuf], release: Option<&str>) -> Result<
         }
     }
     edit::sort_by_track(&mut entries);
-    edit::run_album(entries, Some(update.album), Some(Box::new(source)), config.file_naming(), errors.len())
+    edit::run_album(entries, Some(update.album), Some(Box::new(source)), config.file_naming(), errors.len(), no_release)
 }
 
 /// Removes what an import doesn't keep by default: fields tuvok doesn't
@@ -366,7 +388,9 @@ struct ImportSource {
     originals: Vec<Metadata>,
     infos: Vec<FileInfo>,
     candidates: Vec<Candidate>,
-    current: usize,
+    /// The release in use; `None` until one is chosen, when importing
+    /// without AcoustID.
+    current: Option<usize>,
     warnings: Vec<String>,
 }
 
@@ -448,6 +472,16 @@ impl ImportSource {
             signals,
         };
         (label, score)
+    }
+
+    /// Before a release is chosen: the files as they are, matched to
+    /// nothing.
+    fn no_release(&self) -> AlbumUpdate {
+        let files = (0..self.originals.len())
+            .map(|i| FileUpdate { source: i, base: self.originals[i].clone(), track: None, closest: None })
+            .collect();
+        let album = AlbumInfo { warnings: self.warnings.clone(), ..Default::default() };
+        AlbumUpdate { album, files }
     }
 
     /// The tags and track of each file, and the album, for a fetched candidate.
@@ -555,18 +589,20 @@ impl AlbumSource for ImportSource {
         rows
     }
 
-    fn current(&self) -> usize {
+    fn current(&self) -> Option<usize> {
         self.current
     }
 
     fn select(&mut self, index: usize) -> Result<AlbumUpdate> {
         self.fetch(index)?;
-        self.current = index;
+        self.current = Some(index);
         Ok(self.update(index))
     }
 
     fn track_choices(&self, file: usize) -> Vec<TrackChoice> {
-        let Some(Scored { tracks, multi_disc, assignment, .. }) = &self.candidates[self.current].fetched else {
+        let Some(Scored { tracks, multi_disc, assignment, .. }) =
+            self.current.and_then(|c| self.candidates[c].fetched.as_ref())
+        else {
             return Vec::new();
         };
         tracks
@@ -586,7 +622,7 @@ impl AlbumSource for ImportSource {
     }
 
     fn assign(&mut self, file: usize, track: Option<usize>) -> AlbumUpdate {
-        let current = self.current;
+        let Some(current) = self.current else { return self.no_release() };
         let infos = &self.infos;
         if let Some(Scored { tracks, multi_disc, assignment, .. }) = &mut self.candidates[current].fetched {
             let score = |f: usize, t: usize| matching::pair_score(&infos[f], &tracks[t], *multi_disc);
@@ -596,7 +632,7 @@ impl AlbumSource for ImportSource {
     }
 
     fn rematch(&mut self) -> AlbumUpdate {
-        let current = self.current;
+        let Some(current) = self.current else { return self.no_release() };
         let infos = &self.infos;
         if let Some(scored) = &mut self.candidates[current].fetched {
             scored.assignment = automatic_assignment(infos, &scored.tracks, &scored.release.id);

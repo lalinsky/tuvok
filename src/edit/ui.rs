@@ -25,11 +25,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     match app.mode {
         Mode::ConfirmSave { .. } => draw_confirm_save(frame, app),
-        Mode::ConfirmQuit => draw_confirm_quit(frame, app),
+        Mode::ConfirmQuit { .. } => draw_confirm_quit(frame, app),
         Mode::Warnings => draw_warnings(frame, app),
         Mode::Help { .. } => draw_help(frame, app),
         Mode::Picker { .. } => draw_picker(frame, app),
         Mode::TrackPicker { .. } => draw_track_picker(frame, app),
+        Mode::AskRelease { .. } => draw_ask_release(frame, app),
         Mode::EditText { .. } => draw_text_editor(frame, app),
         _ => {}
     }
@@ -60,7 +61,7 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
             spans.push(format!(" · {} missing", album.missing.len()).yellow());
         }
         let unmatched = app.files.iter().filter(|f| f.track.is_none()).count();
-        if unmatched > 0 {
+        if unmatched > 0 && app.has_release() {
             spans.push(format!(" · {unmatched} unmatched").yellow());
         }
         if !album.warnings.is_empty() {
@@ -76,6 +77,11 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     };
     spans.push(" · ".into());
     let title_x = area.x + spans.iter().map(Span::width).sum::<usize>() as u16;
+    if !app.has_release() {
+        spans.push("no release chosen, r to choose one".yellow());
+        frame.render_widget(Line::from(spans), area);
+        return;
+    }
     spans.push(album.title.clone().bold());
     frame.render_widget(Line::from(spans), area);
     // The album title links to the release page.
@@ -141,7 +147,12 @@ fn track_rows<'a>(app: &App, missing: &'a [MissingTrack]) -> Vec<TrackRow<'a>> {
 
 fn file_prefix(app: &App, i: usize) -> Vec<Span<'static>> {
     let selected = if app.selected.contains(&i) { "● " } else { "  " };
-    let modified = if app.files[i].is_modified() { "* ".yellow() } else { "  ".into() };
+    // Edits to files saving leaves out are dimmed.
+    let modified = match (app.files[i].is_modified(), app.ignored(i)) {
+        (true, false) => "* ".yellow(),
+        (true, true) => "* ".dark_gray(),
+        (false, _) => "  ".into(),
+    };
     vec![selected.cyan(), modified]
 }
 
@@ -329,6 +340,7 @@ fn draw_match_details(frame: &mut Frame, app: &App, area: Rect, multi_disc: bool
             lines.extend(signal_lines(closest));
             lines
         }
+        (None, None) if !app.has_release() => vec![Line::from(" No release chosen yet.").yellow()],
         (None, None) => vec![Line::from(" No track on this release fits this file.").yellow()],
     };
     frame.render_widget(Paragraph::new(lines), inner);
@@ -662,7 +674,10 @@ fn help(app: &App) -> String {
     };
     // The release keys are listed with the tracks, though they work anywhere.
     if app.album.is_some() && app.focus == Focus::Files {
-        keys.extend(["m match", "r release"]);
+        if app.has_release() {
+            keys.push("m match");
+        }
+        keys.push("r release");
         if app.album.as_ref().is_some_and(|a| !a.warnings.is_empty()) {
             keys.push("w warnings");
         }
@@ -672,15 +687,16 @@ fn help(app: &App) -> String {
 }
 
 /// All keys, by where they work, for the help window. Import-only keys
-/// are left out when editing.
-fn key_help(import: bool) -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
+/// are left out when editing, and the ones that need a release before
+/// one is chosen.
+fn key_help(import: bool, release: bool) -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
     let mut tracks = vec![
         ("space", "select the file, for editing several at once"),
         ("A", "select all files, or none"),
         ("Esc", "clear the selection"),
         ("Enter", "go to the tags"),
     ];
-    if import {
+    if release {
         tracks.extend([
             ("m", "match the file to a track by hand"),
             ("R", "match all files automatically again"),
@@ -701,14 +717,12 @@ fn key_help(import: bool) -> Vec<(&'static str, Vec<(&'static str, &'static str)
         ),
     ];
     if import {
-        sections.push((
-            "Release",
-            vec![
-                ("r", "choose another release, or paste one"),
-                ("o", "open the release on MusicBrainz"),
-                ("w", "show the import warnings"),
-            ],
-        ));
+        let mut keys = vec![("r", "choose another release, or paste one")];
+        if release {
+            keys.push(("o", "open the release on MusicBrainz"));
+        }
+        keys.push(("w", "show the import warnings"));
+        sections.push(("Release", keys));
     }
     sections.push((
         "Everywhere",
@@ -728,7 +742,7 @@ fn key_help(import: bool) -> Vec<(&'static str, Vec<(&'static str, &'static str)
 /// The help window. Sections go side by side when they don't fit below
 /// each other, and scroll when that's not enough either.
 fn draw_help(frame: &mut Frame, app: &mut App) {
-    let sections = key_help(app.source.is_some());
+    let sections = key_help(app.source.is_some(), app.has_release());
     let key_width = sections.iter().flat_map(|(_, keys)| keys.iter().map(|(k, _)| k.chars().count())).max().unwrap_or(0);
     let render = |sections: &[(&str, Vec<(&str, &str)>)]| -> Vec<Line<'static>> {
         let mut lines: Vec<Line> = Vec::new();
@@ -924,6 +938,10 @@ fn draw_confirm_save(frame: &mut Frame, app: &mut App) {
             title.push_str(&format!(" into {}", library.display()));
         }
     }
+    let ignored = app.ignored_edits();
+    if ignored > 0 {
+        title.push_str(&format!(" · edits to {ignored} unmatched not saved"));
+    }
     title.push(' ');
     let block = Block::bordered()
         .title(title)
@@ -963,7 +981,7 @@ fn draw_picker(frame: &mut Frame, app: &App) {
     let popup = centered(area, area.width.saturating_sub(4), area.height.saturating_sub(4));
     frame.render_widget(Clear, popup);
 
-    let current = app.source.as_ref().map(|s| s.current());
+    let current = app.source.as_ref().and_then(|s| s.current());
     let visible: Vec<&CandidateRow> = rows.iter().filter(|r| r.matches(filter.text())).collect();
     let header = Row::new(["", "score", "date", "country", "format", "label", "barcode", "tracks", "length", "release"])
         .style(Style::new().dark_gray().bold());
@@ -1042,6 +1060,60 @@ fn draw_picker(frame: &mut Frame, app: &App) {
     }
 }
 
+/// Asks for the release when import has none, saying why.
+fn draw_ask_release(frame: &mut Frame, app: &App) {
+    let Mode::AskRelease { input, error } = &app.mode else { return };
+    let area = frame.area();
+    let width = area.width.saturating_sub(4).min(90);
+    let text_width = width.saturating_sub(4);
+    let wrapped = |lines: Vec<Line<'static>>| Paragraph::new(lines).wrap(Wrap { trim: false });
+    let intro = wrapped(vec![
+        Line::from(app.no_release_reason.clone()).yellow(),
+        Line::default(),
+        Line::from(
+            "Paste the release's MusicBrainz URL or MBID. A release group's URL lists its \
+             releases to choose from.",
+        ),
+    ]);
+    let error = error.as_ref().map(|e| wrapped(vec![Line::from(e.clone()).red()]));
+    let intro_height = intro.line_count(text_width) as u16;
+    let error_height = error.as_ref().map_or(0, |e| e.line_count(text_width) as u16 + 1);
+    // Borders and margins, a blank line, the input line.
+    let height = (intro_height + error_height + 6).min(area.height);
+    let popup = centered(area, width, height);
+
+    let suggested = app.source.as_ref().map_or(0, |s| s.candidates().len());
+    let mut bottom = String::from(" Enter use it · ");
+    if suggested > 0 {
+        bottom.push_str(&format!("Tab releases from tags ({suggested}) · "));
+    }
+    bottom.push_str("Esc look at the files · Ctrl-C quit ");
+    let block = Block::bordered()
+        .title(" No release ")
+        .title_bottom(bottom)
+        .border_style(Style::new().fg(Color::Yellow));
+    let inner = block.inner(popup).inner(ratatui::layout::Margin::new(1, 1));
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+    // The input line comes first when the screen is short; the intro
+    // gives way.
+    let [intro_area, input_area, error_area] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(error_height),
+    ])
+    .areas(inner);
+    frame.render_widget(intro, intro_area);
+    let prompt = "› ";
+    let (text, cursor) = visible_input(input, input_area.width.saturating_sub(2));
+    frame.render_widget(Line::from(vec![prompt.cyan(), text.into()]), input_area);
+    frame.set_cursor_position(Position::new(input_area.x + 2 + cursor, input_area.y));
+    if let Some(error) = error {
+        let [_, area] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(error_area);
+        frame.render_widget(error, area);
+    }
+}
+
 /// The release's tracks to match a file to, in release order, with the
 /// evidence for the one under the cursor below.
 fn draw_track_picker(frame: &mut Frame, app: &mut App) {
@@ -1113,12 +1185,21 @@ fn draw_warnings(frame: &mut Frame, app: &App) {
 }
 
 fn draw_confirm_quit(frame: &mut Frame, app: &App) {
-    let popup = centered(frame.area(), 50, 5);
-    let text = vec![
-        Line::from(format!("{} files have unsaved changes.", app.modified_count())),
-        Line::from(""),
-        Line::from("y quit without saving · s save · n cancel").dark_gray(),
-    ];
+    let Mode::ConfirmQuit { saving, ignored } = app.mode else { return };
+    let mut text = Vec::new();
+    match saving {
+        0 => {}
+        1 => text.push(Line::from("1 file has unsaved changes.")),
+        n => text.push(Line::from(format!("{n} files have unsaved changes."))),
+    }
+    match ignored {
+        0 => {}
+        1 => text.push(Line::from("1 unmatched file has edits that aren't saved.")),
+        n => text.push(Line::from(format!("{n} unmatched files have edits that aren't saved."))),
+    }
+    text.push(Line::from(""));
+    text.push(Line::from("y quit without saving · s save · n cancel").dark_gray());
+    let popup = centered(frame.area(), 56, text.len() as u16 + 2);
     let block = Block::bordered()
         .title(" Quit? ")
         .border_style(Style::new().fg(Color::Yellow));

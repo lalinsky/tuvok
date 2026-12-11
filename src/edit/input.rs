@@ -40,6 +40,14 @@ impl Input {
         self.text.chars().count()
     }
 
+    /// Inserts pasted text at the cursor, on one line.
+    pub fn insert_str(&mut self, text: &str) {
+        let text: String = text.replace('\t', " ").chars().filter(|c| !c.is_control()).collect();
+        let at = self.byte_index(self.cursor);
+        self.text.insert_str(at, &text);
+        self.cursor += text.chars().count();
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> InputResult {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
@@ -100,6 +108,14 @@ mod tests {
 
     fn press(input: &mut Input, code: KeyCode) {
         input.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn pastes_on_one_line() {
+        let mut input = Input::new("ab".into());
+        input.handle_key(KeyEvent::from(KeyCode::Left));
+        input.insert_str("x\ny\r\n");
+        assert_eq!((input.text(), input.cursor()), ("axyb", 3));
     }
 
     #[test]

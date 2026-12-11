@@ -62,6 +62,11 @@ removal on import, and you can keep any of them. Before saving, you get
 an overview of what will happen to each file: which tags change and
 where it goes.
 
+With `--no-acoustid`, the files aren't fingerprinted and you choose the
+release yourself, by pasting its MusicBrainz URL when tuvok starts or
+with `--release`. Files are then matched to tracks by their tags and
+lengths, and you can match any of them by hand with `m`.
+
 `tuvok edit` opens the same editor without the matching, for fixing tags
 by hand.
 
@@ -82,6 +87,7 @@ FLAC, Ogg Vorbis, Opus, MP3 and M4A files are supported.
 tuvok import ~/Downloads/Some\ Album/
 tuvok import --release https://musicbrainz.org/release/... some/files/*.flac
 tuvok import --copy --library ~/Music ~/Downloads/Some\ Album/
+tuvok import --no-acoustid ~/Downloads/Some\ Album/
 tuvok edit *.flac
 ```
 

@@ -86,9 +86,21 @@ impl App {
         artists.any(|a| Some(a) != first)
     }
 
+    /// Files saving leaves alone: in import mode, those matched to no
+    /// track. Their tags would be a guess, and so would where they go.
+    pub fn ignored(&self, index: usize) -> bool {
+        self.source.is_some() && self.files[index].track.is_none()
+    }
+
+    /// Files saving leaves alone though the user edited them.
+    pub fn ignored_edits(&self) -> usize {
+        (0..self.files.len()).filter(|&i| self.ignored(i) && self.files[i].is_modified()).count()
+    }
+
     /// The files saving changes: tags to write, files to place.
     pub fn plan(&self) -> Vec<FilePlan> {
         let mut plans: Vec<FilePlan> = (0..self.files.len())
+            .filter(|&i| !self.ignored(i))
             .filter_map(|i| {
                 let changes = self.files[i].changed_fields();
                 let target = self.target(i);
@@ -200,11 +212,6 @@ impl App {
             remove_empty_dirs(&dir, root, library.as_deref());
         }
         result
-    }
-
-    /// Whether saving would change anything: tags or file locations.
-    pub fn has_pending_changes(&self) -> bool {
-        !self.plan().is_empty()
     }
 }
 
