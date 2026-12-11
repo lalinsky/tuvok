@@ -73,7 +73,7 @@ by hand.
 
 ## Installing
 
-On Linux and macOS (x86_64 or arm64), this installs tuvok, and
+On Linux (x86_64 or arm64) and macOS (Apple silicon), this installs tuvok, and
 Chromaprint's `fpcalc` unless you have it already, into `~/.local/bin`,
 which needs to be on your PATH:
 

@@ -62,6 +62,9 @@ main() {
         aarch64 | arm64) arch=arm64 ;;
         *) fail "no tuvok builds for $(uname -m); build it from source with cargo" ;;
     esac
+    if [ "$os-$arch" = macos-x86_64 ]; then
+        fail "no tuvok builds for Intel Macs; build it from source with cargo"
+    fi
     command -v curl >/dev/null || fail "curl is needed"
     command -v tar >/dev/null || fail "tar is needed"
 

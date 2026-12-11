@@ -1,4 +1,4 @@
-# Builds tuvok for Linux and macOS. A pushed v* tag also publishes the
+# Builds tuvok for Linux and macOS (Apple silicon). A pushed v* tag also publishes the
 # builds as a GitHub release, which install.sh downloads from. Started by
 # hand, it only builds.
 name: Release
@@ -27,9 +27,6 @@ jobs:
           - name: macos-arm64
             os: macos-15
             target: aarch64-apple-darwin
-          - name: macos-x86_64
-            os: macos-15
-            target: x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
     env:
       CARGO_PROFILE_RELEASE_STRIP: "true"
@@ -59,11 +56,7 @@ jobs:
           if [ "$RUNNER_OS" = Linux ]; then
             file "$binary" | grep -q "static" || { echo "not statically linked"; exit 1; }
           fi
-          # The x86_64 macOS build can't run on the arm64 runner without
-          # Rosetta, which may not be there.
-          if [ "${{ matrix.target }}" != x86_64-apple-darwin ]; then
-            "$binary" --version
-          fi
+          "$binary" --version
       - name: Package
         env:
           COPYFILE_DISABLE: "1"
