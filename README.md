@@ -1,6 +1,6 @@
-# tuvok
+# Tuvok
 
-tuvok is a music tagger for the terminal. It works on albums, one at a
+Tuvok is a music tagger for the terminal. It works on albums, one at a
 time: you point it at a folder, it figures out which release the files
 are, shows you how it matched them, and you review the tags before
 anything is written. Then it saves, optionally moves the files into your
@@ -11,7 +11,7 @@ It uses [AcoustID](https://acoustid.org/) fingerprints and
 [MusicBrainz Picard](https://picard.musicbrainz.org/) closely: the same
 tag names and mappings for each format, the same release tags, and
 Picard's tagger script for naming files. If you know Picard, the tags
-tuvok writes should look familiar.
+Tuvok writes should look familiar.
 
 ```
  tuvok import · 13 files · The Prodigy – Music for the Jilted Generation · 2004-08-23 · PL · CD · Sonic Record
@@ -56,7 +56,7 @@ is picked, but you can see the others and switch with `r`, which is
 useful when an album came out in many editions. You can also paste a
 MusicBrainz release or release group URL there.
 
-Nothing is written until you save. Tags tuvok doesn't know (leftovers
+Nothing is written until you save. Tags Tuvok doesn't know (leftovers
 from other taggers, like `ALBUM_ARTIST` or `TRACKC`) are marked for
 removal on import, and you can keep any of them. Before saving, you get
 an overview of what will happen to each file: which tags change and
@@ -64,7 +64,7 @@ where it goes.
 
 With `--no-scan`, the files aren't fingerprinted. The release is the one
 in their MusicBrainz tags, if they were tagged before; otherwise you
-give it with `--release`, or paste its MusicBrainz URL when tuvok
+give it with `--release`, or paste its MusicBrainz URL when Tuvok
 starts. Files are then matched to tracks by their tags and lengths, and
 you can match any of them by hand with `m`.
 
@@ -73,12 +73,30 @@ by hand.
 
 ## Installing
 
-You need Rust and Chromaprint's `fpcalc` (on Debian and Ubuntu, the
-`libchromaprint-tools` package).
+> [!WARNING]
+> Tuvok is alpha quality for now. It changes your files, so try it on
+> copies first, or keep a backup of anything you import with it.
+
+On Linux (x86_64 or arm64) and macOS (Apple silicon), this installs Tuvok, and
+Chromaprint's `fpcalc` unless you have it already, into `~/.local/bin`,
+which needs to be on your PATH:
+
+```
+curl -fsSL https://raw.githubusercontent.com/lalinsky/tuvok/main/install.sh | sh
+```
+
+`TUVOK_INSTALL_DIR` installs elsewhere, and `TUVOK_VERSION` installs a
+given release instead of the latest.
+
+To build it yourself, you need Rust:
 
 ```
 cargo install --path .
 ```
+
+Tuvok then needs Chromaprint's `fpcalc` on your PATH (on Debian and
+Ubuntu, the `libchromaprint-tools` package), unless you only use
+`--no-scan`.
 
 FLAC, Ogg Vorbis, Opus, MP3 and M4A files are supported.
 
@@ -108,7 +126,7 @@ The keys are shown at the bottom of the screen. The main ones:
 
 ## Configuration
 
-tuvok reads `~/.config/tuvok/config.toml` (or `$XDG_CONFIG_HOME/tuvok/`).
+Tuvok reads `~/.config/tuvok/config.toml` (or `$XDG_CONFIG_HOME/tuvok/`).
 Everything is optional.
 
 ```toml
