@@ -7,7 +7,9 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap};
 
 use super::input::Input;
-use super::{App, CandidateRow, DiffLine, Focus, MissingTrack, Mode, RowValue, TagRow, TrackLabel};
+use super::textdiff::{self, Piece};
+use crate::format_length;
+use super::{App, CandidateRow, DiffLine, Focus, MatchValue, MissingTrack, Mode, RowValue, TagRow, TrackLabel};
 use crate::tags;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -173,7 +175,7 @@ fn track_number(disc: u32, position: u32, multi_disc: bool) -> String {
 /// tracks at the end into view.
 fn draw_tracks(frame: &mut Frame, app: &mut App, area: Rect, album: &super::AlbumInfo) {
     let [area, details] = Layout::vertical([Constraint::Fill(1), Constraint::Length(DETAILS_HEIGHT)]).areas(area);
-    draw_match_details(frame, app, details, album.multi_disc);
+    draw_match_details(frame, app, details);
 
     let rows = track_rows(app, &album.missing);
     // Pad titles so the files line up in a column, within reason.
@@ -279,43 +281,81 @@ fn track_line(
 /// One signal per line, plus the borders.
 const DETAILS_HEIGHT: u16 = 7;
 
-/// The evidence for the match of the file under the cursor: each signal
-/// with the track and file values and whether it supports the match.
-fn draw_match_details(frame: &mut Frame, app: &App, area: Rect, multi_disc: bool) {
+/// The evidence for the match of the file under the cursor, one signal
+/// per line: whether it supports the match, and what was compared.
+fn draw_match_details(frame: &mut Frame, app: &App, area: Rect) {
     let Some(file) = app.files.get(app.cursor()) else { return };
-    let title = match &file.track {
-        Some(t) => format!(" Match · {} {} ", track_number(t.disc, t.position, multi_disc).trim(), t.title),
-        None => " Match ".to_string(),
-    };
-    let block = Block::bordered().border_style(Style::new().dark_gray()).title(title);
+    let block = Block::bordered()
+        .border_style(Style::new().dark_gray())
+        .title(format!(" Match · {} ", file.display));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let Some(track) = &file.track else {
         frame.render_widget(Line::from(" No track on this release fits this file.").yellow(), inner);
         return;
     };
-    let width = inner.width.saturating_sub(18) as usize / 2;
     let lines: Vec<Line> = track
         .signals
         .iter()
         .map(|signal| {
             let mark = if signal.score > 0.5 {
-                "✓".green()
+                " ✓ ".green()
             } else if signal.score < -0.5 {
-                "✗".red()
+                " ✗ ".red()
             } else {
-                "–".dark_gray()
+                " – ".dark_gray()
             };
-            let file_value = if signal.file.is_empty() { "–".to_string() } else { signal.file.clone() };
-            Line::from(vec![
-                format!(" {:<14}", signal.name).dark_gray(),
-                format!("{} ", pad(&signal.track, width)).into(),
-                format!("{} ", pad(&file_value, width)).into(),
-                mark,
-            ])
+            let mut spans = vec![mark, format!("{:<13}", signal.name).dark_gray()];
+            spans.extend(match_value(&signal.value, signal.score > 0.0));
+            Line::from(spans)
         })
         .collect();
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// A compared value: the track's, with how the file differs. A difference
+/// that still supports the match, like a few seconds of length, isn't
+/// shown as a warning.
+fn match_value(value: &MatchValue, supports: bool) -> Vec<Span<'static>> {
+    match value {
+        MatchValue::Note(note) => vec![note.clone().into()],
+        MatchValue::Text { track, file } if file.is_empty() => {
+            vec![track.clone().into(), "  none in the file".dark_gray()]
+        }
+        MatchValue::Text { track, file } => match textdiff::diff(file, track) {
+            Some(pieces) => pieces
+                .into_iter()
+                .map(|piece| match piece {
+                    Piece::Same(text) => text.into(),
+                    Piece::Removed(text) => text.red().crossed_out(),
+                    Piece::Added(text) => text.green(),
+                })
+                .collect(),
+            None => vec![track.clone().into(), "  file: ".dark_gray(), file.clone().red()],
+        },
+        MatchValue::Length { track, file } => {
+            let mut spans = vec![track.map(format_length).unwrap_or_else(|| "unknown".into()).into()];
+            match (track, file) {
+                (Some(track), Some(file)) => {
+                    let diff = file - track;
+                    if diff.abs() >= 0.5 {
+                        let how = if diff > 0.0 { "longer" } else { "shorter" };
+                        let text = format!("  file {} {how}", format_seconds(diff.abs()));
+                        spans.push(if supports { text.dark_gray() } else { text.yellow() });
+                    }
+                }
+                (None, None) => {}
+                (Some(_), None) => spans.push("  file length unknown".dark_gray()),
+                (None, Some(file)) => spans.push(format!("  file {}", format_length(*file)).dark_gray()),
+            }
+            spans
+        }
+    }
+}
+
+/// A difference in length: "2s", or "1:05" from a minute up.
+fn format_seconds(seconds: f64) -> String {
+    if seconds < 59.5 { format!("{}s", seconds.round()) } else { format_length(seconds) }
 }
 
 fn draw_tags(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -869,4 +909,25 @@ fn draw_confirm_quit(frame: &mut Frame, app: &App) {
         .border_style(Style::new().fg(Color::Yellow));
     frame.render_widget(Clear, popup);
     frame.render_widget(Paragraph::new(text).block(block).centered(), popup);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(spans: Vec<Span>) -> String {
+        spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn length_differences() {
+        let length = |track, file| text(match_value(&MatchValue::Length { track, file }, true));
+        assert_eq!(length(Some(401.0), Some(401.3)), "6:41");
+        assert_eq!(length(Some(401.0), Some(403.4)), "6:41  file 2s longer");
+        assert_eq!(length(Some(401.0), Some(330.0)), "6:41  file 1:11 shorter");
+        assert_eq!(length(Some(401.0), None), "6:41  file length unknown");
+        assert_eq!(length(None, None), "unknown");
+        assert_eq!(format_seconds(59.4), "59s");
+        assert_eq!(format_seconds(59.6), "1:00");
+    }
 }

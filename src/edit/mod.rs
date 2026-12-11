@@ -2,6 +2,7 @@
 
 mod input;
 mod plan;
+mod textdiff;
 mod ui;
 
 pub use plan::{FileNaming, FilePlan};
@@ -57,11 +58,20 @@ pub struct TrackLabel {
 pub struct MatchSignal {
     /// Short label, e.g. "length".
     pub name: String,
-    /// Track and file values, shown when they differ.
-    pub track: String,
-    pub file: String,
+    pub value: MatchValue,
     /// Positive supports the match, negative contradicts it, 0 is unknown.
     pub score: f64,
+}
+
+/// What a match signal compared.
+#[derive(Debug, Clone)]
+pub enum MatchValue {
+    /// A finding, like "AcoustID 0.97".
+    Note(String),
+    /// Values on the track and in the file, shown as an inline diff.
+    Text { track: String, file: String },
+    /// Lengths in seconds, of the track and the file.
+    Length { track: Option<f64>, file: Option<f64> },
 }
 
 /// A candidate release, as shown in the release picker.

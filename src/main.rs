@@ -125,3 +125,9 @@ fn main() -> Result<()> {
     }
     Ok(())
 }
+
+/// A length as "6:41".
+pub fn format_length(seconds: f64) -> String {
+    let s = seconds.round() as u64;
+    format!("{}:{:02}", s / 60, s % 60)
+}

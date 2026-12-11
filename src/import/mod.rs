@@ -21,7 +21,7 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 
 use crate::edit::{
-    self, AlbumInfo, AlbumSource, AlbumUpdate, CandidateRow, FileEntry, FileUpdate, MatchSignal, MissingTrack,
+    self, AlbumInfo, AlbumSource, AlbumUpdate, CandidateRow, FileEntry, FileUpdate, MatchSignal, MatchValue, MissingTrack,
     TrackLabel,
 };
 use crate::config::Config;
@@ -428,8 +428,18 @@ impl ImportSource {
                     .into_iter()
                     .map(|s| MatchSignal {
                         name: signal_name(s.kind).to_string(),
-                        track: s.track,
-                        file: s.file,
+                        value: match s.kind {
+                            matching::SignalKind::Fingerprint | matching::SignalKind::RecordingId => {
+                                MatchValue::Note(s.file)
+                            }
+                            matching::SignalKind::Length => MatchValue::Length {
+                                track: track.length,
+                                file: self.infos[i].duration,
+                            },
+                            matching::SignalKind::Number | matching::SignalKind::Title => {
+                                MatchValue::Text { track: s.track, file: s.file }
+                            }
+                        },
                         score: s.score,
                     })
                     .collect();

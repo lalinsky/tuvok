@@ -92,9 +92,11 @@ pub fn tracks(release: &Release) -> Vec<TrackInfo> {
     tracks
 }
 
-/// Lowercase letters and digits, words separated by single spaces.
+/// Lowercase letters and digits, words separated by single spaces, in
+/// composed Unicode, so file names from macOS compare equal.
 fn normalize(text: &str) -> String {
-    text.chars()
+    use unicode_normalization::UnicodeNormalization;
+    text.nfc()
         .map(|c| if c.is_alphanumeric() { c.to_lowercase().next().unwrap_or(c) } else { ' ' })
         .collect::<String>()
         .split_whitespace()
@@ -135,10 +137,6 @@ pub enum SignalKind {
     RecordingId,
 }
 
-pub fn format_length(seconds: f64) -> String {
-    let s = seconds.round() as u64;
-    format!("{}:{:02}", s / 60, s % 60)
-}
 
 /// The evidence for a file being this track. Signals with nothing to compare
 /// (no fingerprint, no tag) are included with a score of 0, so the UI can
@@ -176,8 +174,8 @@ pub fn pair_signals(file: &FileInfo, track: &TrackInfo, multi_disc: bool) -> Vec
     };
     signals.push(Signal {
         kind: SignalKind::Length,
-        track: track.length.map(format_length).unwrap_or_default(),
-        file: file.duration.map(format_length).unwrap_or_default(),
+        track: track.length.map(crate::format_length).unwrap_or_default(),
+        file: file.duration.map(crate::format_length).unwrap_or_default(),
         score,
     });
 
