@@ -556,11 +556,21 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         }
         Mode::EditValue { .. } => Line::from(" Enter apply · Esc cancel · Ctrl-N another value").dark_gray(),
         _ => match &app.status {
-            Some(status) => Line::from(format!(" {status}")).yellow(),
+            Some(status) => status_line(status),
             None => Line::from(format!(" {}", help(app))).dark_gray(),
         },
     };
     frame.render_widget(line, area);
+}
+
+fn status_line(status: &super::Status) -> Line<'static> {
+    let mut line = Line::from(format!(" {}", status.text)).yellow();
+    if let Some(remaining) = status.remaining() {
+        let max = super::NOTICE_DOTS as usize;
+        let dots = (remaining * max as f64).ceil() as usize;
+        line.push_span(Span::from(format!(" {}", "·".repeat(dots.min(max)))).dark_gray());
+    }
+    line
 }
 
 /// The keys that do something where the focus is: the pane's own keys

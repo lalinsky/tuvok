@@ -8,6 +8,7 @@ pub use plan::{FileNaming, FilePlan};
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ratatui::DefaultTerminal;
@@ -151,6 +152,29 @@ pub struct AlbumInfo {
     pub release_comment: String,
 }
 
+/// A message on the bottom line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    pub text: String,
+    /// When a notice goes away by itself. Messages that need reading, like
+    /// problems, stay until the next key press.
+    pub expires: Option<Instant>,
+}
+
+/// How long a notice stays.
+pub const NOTICE_TIME: Duration = Duration::from_secs(4);
+/// Dots after a notice, one fewer as its time runs out.
+pub const NOTICE_DOTS: u32 = 6;
+
+impl Status {
+    /// How much of a notice's time is left, from 1 to 0.
+    pub fn remaining(&self) -> Option<f64> {
+        let expires = self.expires?;
+        let left = expires.saturating_duration_since(Instant::now());
+        Some(left.as_secs_f64() / NOTICE_TIME.as_secs_f64())
+    }
+}
+
 impl FileEntry {
     pub fn is_modified(&self) -> bool {
         self.original != self.metadata
@@ -258,7 +282,7 @@ pub struct App {
     pub selected: BTreeSet<usize>,
     pub focus: Focus,
     pub mode: Mode,
-    pub status: Option<String>,
+    pub status: Option<Status>,
     pub file_state: ListState,
     /// First visible row of the track list in import mode, where rows
     /// include missing tracks and so differ from file indexes.
@@ -344,12 +368,16 @@ pub fn run_album(
     let mut app = App::new(files);
     app.source = source;
     app.naming = naming;
+    let mut problems = Vec::new();
     if skipped > 0 {
-        app.status = Some(format!("Skipped {skipped} file(s) that could not be loaded"));
+        problems.push(format!("Skipped {skipped} file(s) that could not be loaded"));
     }
     if let Some(warning) = album.as_ref().and_then(|a| a.warnings.first()) {
         let more = album.as_ref().map_or(0, |a| a.warnings.len() - 1);
-        app.status = Some(if more > 0 { format!("{warning} (and {more} more)") } else { warning.clone() });
+        problems.push(if more > 0 { format!("{warning} (and {more} more)") } else { warning.clone() });
+    }
+    if !problems.is_empty() {
+        app.message(problems.join(" · "));
     }
     app.album = album;
     let mut terminal = ratatui::init();
@@ -379,12 +407,35 @@ impl App {
         }
     }
 
+    /// Shows a message that goes away by itself after a while.
+    fn notice(&mut self, text: impl Into<String>) {
+        self.status = Some(Status { text: text.into(), expires: Some(Instant::now() + NOTICE_TIME) });
+    }
+
+    /// Shows a message until the next key press.
+    fn message(&mut self, text: impl Into<String>) {
+        self.status = Some(Status { text: text.into(), expires: None });
+    }
+
     fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         while !self.quit {
             terminal.draw(|frame| ui::draw(frame, self))?;
             if let Some(pending) = self.pending.take() {
                 self.run_pending(pending);
                 continue;
+            }
+            // While a notice counts down, redraw when the next dot goes.
+            if let Some(expires) = self.status.as_ref().and_then(|s| s.expires) {
+                let left = expires.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    self.status = None;
+                    continue;
+                }
+                let step = NOTICE_TIME / NOTICE_DOTS;
+                let wait = Duration::from_nanos((left.as_nanos() % step.as_nanos()) as u64);
+                if !event::poll(if wait.is_zero() { step } else { wait })? {
+                    continue;
+                }
             }
             if let Event::Key(key) = event::read()?
                 && key.kind == KeyEventKind::Press
@@ -403,15 +454,18 @@ impl App {
         };
         match index {
             // Pasted the release already in use.
-            Ok(Some(index)) if index == source.current() => self.status = None,
+            Ok(Some(index)) if index == source.current() => {
+                let title = self.album.as_ref().map(|a| a.title.clone()).unwrap_or_default();
+                self.notice(format!("Already using {title}"));
+            }
             Ok(Some(index)) => match source.select(index) {
                 Ok(update) => {
-                    self.status = Some(format!("Switched to {}", update.album.title));
+                    self.notice(format!("Switched to {}", update.album.title));
                     self.apply_update(update);
                 }
                 // Back to the picker, which now shows the failure.
                 Err(err) => {
-                    self.status = Some(format!("{err:#}"));
+                    self.message(format!("{err:#}"));
                     self.open_picker();
                 }
             },
@@ -421,7 +475,7 @@ impl App {
                 self.open_picker();
             }
             Err(err) => {
-                self.status = Some(format!("{err:#}"));
+                self.message(format!("{err:#}"));
                 self.open_picker();
             }
         }
@@ -615,7 +669,7 @@ impl App {
         };
         let text = values.iter().any(|v| v.contains('\n')) || is_multiline_field(&name);
         if text && values.len() > 1 {
-            self.status = Some(format!("{name} has several multi-line values, which tuvok can't edit yet"));
+            self.message(format!("{name} has several multi-line values, which tuvok can't edit yet"));
             return;
         }
         enum Editor {
@@ -695,7 +749,7 @@ impl App {
         let plans = self.plan();
         if plans.is_empty() {
             self.mode = Mode::Normal;
-            self.status = Some("Nothing to save".into());
+            self.notice("Nothing to save");
         } else {
             self.mode = Mode::ConfirmSave {
                 plans,
@@ -774,7 +828,7 @@ impl App {
                                     self.start_edit(name, false);
                                     return;
                                 }
-                                self.status = Some(format!("Invalid field name: {name:?}"));
+                                self.message(format!("Invalid field name: {name:?}"));
                                 Mode::AddField { input, choice, menu }
                             }
                         }
@@ -866,10 +920,12 @@ impl App {
                         if result.placed > 0 {
                             status.push_str(&format!(", {verb} {}", result.placed));
                         }
-                        if !result.errors.is_empty() {
+                        if result.errors.is_empty() {
+                            self.notice(status);
+                        } else {
                             status.push_str(&format!(" · {} problems: {}", result.errors.len(), result.errors.join("; ")));
+                            self.message(status);
                         }
-                        self.status = Some(status);
                         return;
                     }
                     KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') => return,
@@ -952,7 +1008,7 @@ impl App {
                     if text.is_empty() {
                         return Mode::Picker { rows, choice, filter, filtering, paste: None };
                     }
-                    self.status = Some(format!("Fetching {text}…"));
+                    self.message(format!("Fetching {text}…"));
                     self.pending = Some(Pending::Add(text));
                     Mode::Normal
                 }
@@ -994,7 +1050,7 @@ impl App {
                 if self.source.as_ref().is_some_and(|s| s.current() == row.index) {
                     return Mode::Normal;
                 }
-                self.status = Some(format!("Switching to {}…", row.title));
+                self.message(format!("Switching to {}…", row.title));
                 self.pending = Some(Pending::Select(row.index));
                 return Mode::Normal;
             }
@@ -1014,10 +1070,10 @@ impl App {
             KeyCode::Char('r') if self.source.is_some() => self.open_picker(),
             KeyCode::Char('o') if self.album.is_some() => {
                 let url = self.album.as_ref().map(|a| a.url.clone()).unwrap_or_default();
-                self.status = Some(match open_in_browser(&url) {
-                    Ok(()) => format!("Opened {url}"),
-                    Err(err) => format!("Cannot open {url}: {err}"),
-                });
+                match open_in_browser(&url) {
+                    Ok(()) => self.notice(format!("Opened {url}")),
+                    Err(err) => self.message(format!("Cannot open {url}: {err}")),
+                }
             }
             KeyCode::Char('c') if ctrl => self.request_quit(),
             KeyCode::Tab | KeyCode::BackTab => {
@@ -1076,7 +1132,7 @@ impl App {
                 }
             }
             KeyCode::Char('e' | 'E' | 'd' | 'u') | KeyCode::Delete => {
-                self.status = Some("Switch to the tags (Tab) to edit them".into());
+                self.notice("Switch to the tags (Tab) to edit them");
             }
             KeyCode::Char('s') => self.open_save(),
             _ => {}
