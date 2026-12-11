@@ -2190,6 +2190,7 @@ dependencies = [
  "pathfinding",
  "ratatui",
  "ratatui-textarea",
+ "regex",
  "serde",
  "serde_json",
  "strsim",

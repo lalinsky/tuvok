@@ -1,7 +1,10 @@
 //! Edit mode: manual tag editing for a set of files.
 
 mod input;
+mod plan;
 mod ui;
+
+pub use plan::{FileNaming, FilePlan};
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
@@ -32,6 +35,8 @@ pub struct FileEntry {
     pub base: Metadata,
     /// The release track this file was matched to, in import mode.
     pub track: Option<TrackLabel>,
+    /// Whether this is a copy saving made; it's moved, not copied again.
+    pub copied: bool,
 }
 
 /// A release track shown next to a file in import mode.
@@ -142,6 +147,8 @@ pub struct AlbumInfo {
     pub warnings: Vec<String>,
     /// The release's MusicBrainz page.
     pub url: String,
+    /// The release's disambiguation, `%_releasecomment%` in naming scripts.
+    pub release_comment: String,
 }
 
 impl FileEntry {
@@ -221,7 +228,15 @@ pub enum Mode {
         list: bool,
         editor: Box<TextArea<'static>>,
     },
-    ConfirmSave { scroll: u16 },
+    /// The save overview: what happens to each file. `expanded` are the
+    /// plans whose tag changes are shown.
+    ConfirmSave {
+        plans: Vec<FilePlan>,
+        cursor: usize,
+        expanded: BTreeSet<usize>,
+        /// First line shown, kept by the drawing code.
+        offset: usize,
+    },
     ConfirmQuit,
     /// Showing the import warnings.
     Warnings,
@@ -251,6 +266,11 @@ pub struct App {
     pub tag_state: TableState,
     /// Releases to choose from, in import mode.
     source: Option<Box<dyn AlbumSource>>,
+    /// How saving renames or moves files; `None` leaves them in place.
+    pub naming: Option<FileNaming>,
+    /// The folder the files were loaded from. Saving removes folders it
+    /// empties up to this one, never above.
+    source_root: PathBuf,
     pending: Option<Pending>,
     quit: bool,
 }
@@ -258,10 +278,15 @@ pub struct App {
 /// Loads the files. Returns the loaded entries and errors for files that
 /// could not be loaded.
 pub fn load_files(paths: &[PathBuf]) -> (Vec<FileEntry>, Vec<String>) {
-    let root = common_dir(paths);
+    // Absolute, so paths compare with where saving puts files.
+    let paths: Vec<PathBuf> = paths
+        .iter()
+        .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()))
+        .collect();
+    let root = common_dir(&paths);
     let mut files = Vec::new();
     let mut errors = Vec::new();
-    for path in paths {
+    for path in &paths {
         match formats::load(path) {
             Ok((format, metadata)) => {
                 let display = path
@@ -277,6 +302,7 @@ pub fn load_files(paths: &[PathBuf]) -> (Vec<FileEntry>, Vec<String>) {
                     base: metadata.clone(),
                     metadata,
                     track: None,
+                    copied: false,
                 });
             }
             Err(err) => errors.push(format!("{}: {err:#}", path.display())),
@@ -301,8 +327,9 @@ fn common_dir(paths: &[PathBuf]) -> PathBuf {
     common
 }
 
+/// Runs the editor in edit mode, which leaves files where they are.
 pub fn run(files: Vec<FileEntry>, skipped: usize) -> Result<()> {
-    run_album(files, None, None, skipped)
+    run_album(files, None, None, None, skipped)
 }
 
 /// Runs the editor. In import mode, `album` is shown in the header and
@@ -311,10 +338,12 @@ pub fn run_album(
     files: Vec<FileEntry>,
     album: Option<AlbumInfo>,
     source: Option<Box<dyn AlbumSource>>,
+    naming: Option<FileNaming>,
     skipped: usize,
 ) -> Result<()> {
     let mut app = App::new(files);
     app.source = source;
+    app.naming = naming;
     if skipped > 0 {
         app.status = Some(format!("Skipped {skipped} file(s) that could not be loaded"));
     }
@@ -331,7 +360,9 @@ pub fn run_album(
 
 impl App {
     pub fn new(files: Vec<FileEntry>) -> Self {
+        let source_root = common_dir(&files.iter().map(|f| f.path.clone()).collect::<Vec<_>>());
         Self {
+            source_root,
             files,
             album: None,
             selected: BTreeSet::new(),
@@ -342,6 +373,7 @@ impl App {
             list_offset: 0,
             tag_state: TableState::default().with_selected(Some(0)),
             source: None,
+            naming: None,
             pending: None,
             quit: false,
         }
@@ -535,22 +567,6 @@ impl App {
         });
     }
 
-    /// Saves all modified files. Returns the number saved and the errors.
-    pub fn save(&mut self) -> (usize, Vec<String>) {
-        let mut saved = 0;
-        let mut errors = Vec::new();
-        for file in self.files.iter_mut().filter(|f| f.is_modified()) {
-            match formats::save(&file.path, file.format, &file.original, &file.metadata) {
-                Ok(()) => {
-                    file.original = file.metadata.clone();
-                    saved += 1;
-                }
-                Err(err) => errors.push(format!("{err:#}")),
-            }
-        }
-        (saved, errors)
-    }
-
     fn move_cursor(&mut self, delta: isize) {
         let (current, len) = match self.focus {
             Focus::Files => (self.cursor(), self.files.len()),
@@ -674,8 +690,25 @@ impl App {
         }
     }
 
+    /// Opens the save overview, if there's anything to save.
+    fn open_save(&mut self) {
+        let plans = self.plan();
+        if plans.is_empty() {
+            self.mode = Mode::Normal;
+            self.status = Some("Nothing to save".into());
+        } else {
+            self.mode = Mode::ConfirmSave {
+                plans,
+                cursor: 0,
+                expanded: BTreeSet::new(),
+                offset: 0,
+            };
+        }
+    }
+
     fn request_quit(&mut self) {
-        if self.modified_count() > 0 {
+        // Files still to move count as unsaved too.
+        if self.modified_count() > 0 || self.has_pending_changes() {
             self.mode = Mode::ConfirmQuit;
         } else {
             self.quit = true;
@@ -814,32 +847,79 @@ impl App {
                     }
                 }
             }
-            Mode::ConfirmSave { scroll } => match key.code {
-                KeyCode::Char('y') | KeyCode::Enter => {
-                    let (saved, errors) = self.save();
-                    self.status = Some(if errors.is_empty() {
-                        format!("Saved {saved} files")
-                    } else {
-                        format!("Saved {saved} files, {} failed: {}", errors.len(), errors.join("; "))
-                    });
-                    Mode::Normal
+            Mode::ConfirmSave {
+                plans,
+                cursor,
+                mut expanded,
+                offset,
+            } => {
+                let last = plans.len().saturating_sub(1);
+                let cursor = match key.code {
+                    KeyCode::Char('y') => {
+                        let result = self.save();
+                        let verb = match self.naming.as_ref().map(|n| n.mode) {
+                            Some(crate::config::FileMode::Copy) => "copied",
+                            Some(crate::config::FileMode::Rename) => "renamed",
+                            _ => "moved",
+                        };
+                        let mut status = format!("Tagged {} files", result.tagged);
+                        if result.placed > 0 {
+                            status.push_str(&format!(", {verb} {}", result.placed));
+                        }
+                        if !result.errors.is_empty() {
+                            status.push_str(&format!(" · {} problems: {}", result.errors.len(), result.errors.join("; ")));
+                        }
+                        self.status = Some(status);
+                        return;
+                    }
+                    KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') => return,
+                    KeyCode::Down | KeyCode::Char('j') => (cursor + 1).min(last),
+                    KeyCode::Up | KeyCode::Char('k') => cursor.saturating_sub(1),
+                    KeyCode::PageDown => (cursor + 10).min(last),
+                    KeyCode::PageUp => cursor.saturating_sub(10),
+                    KeyCode::Home | KeyCode::Char('g') => 0,
+                    KeyCode::End | KeyCode::Char('G') => last,
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        if !expanded.remove(&cursor) {
+                            expanded.insert(cursor);
+                        }
+                        cursor
+                    }
+                    KeyCode::Right | KeyCode::Char('l') => {
+                        expanded.insert(cursor);
+                        cursor
+                    }
+                    KeyCode::Left | KeyCode::Char('h') => {
+                        expanded.remove(&cursor);
+                        cursor
+                    }
+                    // All details, or none if all are shown.
+                    KeyCode::Char('a') => {
+                        if expanded.len() == plans.len() {
+                            expanded.clear();
+                        } else {
+                            expanded = (0..plans.len()).collect();
+                        }
+                        cursor
+                    }
+                    _ => cursor,
+                };
+                Mode::ConfirmSave {
+                    plans,
+                    cursor,
+                    expanded,
+                    offset,
                 }
-                KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') => Mode::Normal,
-                KeyCode::Down | KeyCode::Char('j') => Mode::ConfirmSave { scroll: scroll.saturating_add(1) },
-                KeyCode::Up | KeyCode::Char('k') => Mode::ConfirmSave { scroll: scroll.saturating_sub(1) },
-                KeyCode::PageDown => Mode::ConfirmSave { scroll: scroll.saturating_add(10) },
-                KeyCode::PageUp => Mode::ConfirmSave { scroll: scroll.saturating_sub(10) },
-                KeyCode::Home => Mode::ConfirmSave { scroll: 0 },
-                // Limited to the end when drawn.
-                KeyCode::End => Mode::ConfirmSave { scroll: u16::MAX },
-                _ => Mode::ConfirmSave { scroll },
-            },
+            }
             Mode::ConfirmQuit => match key.code {
                 KeyCode::Char('y') => {
                     self.quit = true;
                     Mode::Normal
                 }
-                KeyCode::Char('s') => Mode::ConfirmSave { scroll: 0 },
+                KeyCode::Char('s') => {
+                    self.open_save();
+                    return;
+                }
                 KeyCode::Char('n') | KeyCode::Esc => Mode::Normal,
                 _ => Mode::ConfirmQuit,
             },
@@ -998,49 +1078,41 @@ impl App {
             KeyCode::Char('e' | 'E' | 'd' | 'u') | KeyCode::Delete => {
                 self.status = Some("Switch to the tags (Tab) to edit them".into());
             }
-            KeyCode::Char('s') => {
-                if self.modified_count() > 0 {
-                    self.mode = Mode::ConfirmSave { scroll: 0 };
-                } else {
-                    self.status = Some("Nothing to save".into());
-                }
-            }
+            KeyCode::Char('s') => self.open_save(),
             _ => {}
         }
     }
 
-    /// Lines describing the pending changes, per modified file.
-    pub fn diff(&self) -> Vec<DiffLine> {
+    /// The tag changes of a file, named like in the tag panel.
+    pub fn file_diff(&self, index: usize) -> Vec<DiffLine> {
+        let file = &self.files[index];
         let mut lines = Vec::new();
-        for file in self.files.iter().filter(|f| f.is_modified()) {
-            lines.push(DiffLine::File(file.display.clone()));
-            let mut seen = HashSet::new();
-            let mut names: Vec<&str> = file
-                .original
-                .names()
-                .chain(file.metadata.names())
-                .filter(|n| seen.insert(*n))
-                .collect();
-            // In the tag panel's order: fields tuvok doesn't interpret last.
-            names.sort_by_key(|name| (!tags::is_native(name), metadata::field_sort_key(name)));
-            for name in names {
-                let old = file.original.get(name);
-                let new = file.metadata.get(name);
-                if old == new {
-                    continue;
-                }
-                let native = tags::is_native(name);
-                let field = |values: &[String]| DiffField {
-                    name: if native { name.to_string() } else { file.format.stored_name(name) },
-                    native,
-                    value: metadata::join_values(values),
-                };
-                if let Some(old) = old {
-                    lines.push(DiffLine::Removed(field(old)));
-                }
-                if let Some(new) = new {
-                    lines.push(DiffLine::Added(field(new)));
-                }
+        let mut seen = HashSet::new();
+        let mut names: Vec<&str> = file
+            .original
+            .names()
+            .chain(file.metadata.names())
+            .filter(|n| seen.insert(*n))
+            .collect();
+        // In the tag panel's order: fields tuvok doesn't interpret last.
+        names.sort_by_key(|name| (!tags::is_native(name), metadata::field_sort_key(name)));
+        for name in names {
+            let old = file.original.get(name);
+            let new = file.metadata.get(name);
+            if old == new {
+                continue;
+            }
+            let native = tags::is_native(name);
+            let field = |values: &[String]| DiffField {
+                name: if native { name.to_string() } else { file.format.stored_name(name) },
+                native,
+                value: metadata::join_values(values),
+            };
+            if let Some(old) = old {
+                lines.push(DiffLine::Removed(field(old)));
+            }
+            if let Some(new) = new {
+                lines.push(DiffLine::Added(field(new)));
             }
         }
         lines
@@ -1075,7 +1147,6 @@ fn is_multiline_field(name: &str) -> bool {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum DiffLine {
-    File(String),
     Removed(DiffField),
     Added(DiffField),
 }
@@ -1105,6 +1176,7 @@ mod tests {
             base: metadata.clone(),
             metadata,
             track: None,
+            copied: false,
         }
     }
 
@@ -1169,9 +1241,8 @@ mod tests {
         let mut app = app();
         app.set_field("title", vec!["Uno".into()]);
         assert_eq!(
-            app.diff(),
+            app.file_diff(0),
             vec![
-                DiffLine::File("1.flac".to_string()),
                 DiffLine::Removed(DiffField { name: "title".into(), native: true, value: "One".into() }),
                 DiffLine::Added(DiffField { name: "title".into(), native: true, value: "Uno".into() }),
             ]
@@ -1183,7 +1254,7 @@ mod tests {
         let mut app = App::new(vec![entry("1.flac", &[("album_artist", &["X"])])]);
         app.files[0].metadata.remove("album_artist");
         assert_eq!(
-            app.diff()[1],
+            app.file_diff(0)[0],
             DiffLine::Removed(DiffField { name: "ALBUM_ARTIST".into(), native: false, value: "X".into() })
         );
     }

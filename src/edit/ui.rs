@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap};
 
 use super::input::Input;
-use super::{App, CandidateRow, DiffField, DiffLine, Focus, MissingTrack, Mode, RowValue, TagRow, TrackLabel};
+use super::{App, CandidateRow, DiffLine, Focus, MissingTrack, Mode, RowValue, TagRow, TrackLabel};
 use crate::tags;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -22,12 +22,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_footer(frame, app, footer);
 
     match app.mode {
-        Mode::ConfirmSave { scroll } => {
-            // Keep the scroll position within the text, so scrolling back
-            // up responds right away.
-            let scroll = draw_confirm_save(frame, app, scroll);
-            app.mode = Mode::ConfirmSave { scroll };
-        }
+        Mode::ConfirmSave { .. } => draw_confirm_save(frame, app),
         Mode::ConfirmQuit => draw_confirm_quit(frame, app),
         Mode::Warnings => draw_warnings(frame, app),
         Mode::Picker { .. } => draw_picker(frame, app),
@@ -630,51 +625,118 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
     )
 }
 
-/// Draws the save confirmation. Returns the scroll position, limited so the
-/// last line of the diff is at the bottom at most.
-fn draw_confirm_save(frame: &mut Frame, app: &App, scroll: u16) -> u16 {
+/// The save overview: each file with its tag changes and where it goes,
+/// with the changes themselves for the expanded ones.
+fn draw_confirm_save(frame: &mut Frame, app: &mut App) {
+    let Mode::ConfirmSave {
+        plans,
+        cursor,
+        expanded,
+        offset,
+    } = &app.mode
+    else {
+        return;
+    };
     let area = frame.area();
     let popup = centered(area, area.width.saturating_sub(8).max(40), area.height.saturating_sub(4).max(10));
+    let library = app.naming.as_ref().and_then(|n| n.library.as_deref());
 
-    let lines: Vec<Line> = app
-        .diff()
-        .into_iter()
-        .map(|line| {
-            // Names as in the tag panel: fields tuvok doesn't interpret
-            // under their stored name, in magenta italic.
-            let field = |sign: &str, field: DiffField, color: Color| {
-                let name = if field.native {
-                    Span::styled(field.name, Style::new().fg(color))
-                } else {
-                    field.name.magenta().italic()
-                };
-                Line::from(vec![
-                    Span::styled(format!("  {sign} "), Style::new().fg(color)),
-                    name,
-                    Span::styled(format!(": {}", field.value), Style::new().fg(color)),
-                ])
+    // Each file's lines; the highlighted file's first line stays in view.
+    let items: Vec<Vec<Line>> = plans
+        .iter()
+        .enumerate()
+        .map(|(i, plan)| {
+            let file = &app.files[plan.file];
+            let open = expanded.contains(&i);
+            let arrow = match (plan.changes, open) {
+                (0, _) => "  ",
+                (_, true) => "▾ ",
+                (_, false) => "▸ ",
             };
-            match line {
-                DiffLine::File(name) => Line::from(name).bold(),
-                DiffLine::Removed(f) => field("-", f, Color::Red),
-                DiffLine::Added(f) => field("+", f, Color::Green),
+            let changes = match plan.changes {
+                0 => Span::from("  tags unchanged").dark_gray(),
+                1 => Span::from("  1 tag change").yellow(),
+                n => Span::from(format!("  {n} tag changes")).yellow(),
+            };
+            let mut name = Span::from(file.display.clone());
+            if i == *cursor {
+                name = name.reversed();
             }
+            let mut lines = vec![Line::from(vec![arrow.into(), name, changes])];
+            if let Some(target) = &plan.target {
+                // Moved files show the path in the library, renamed ones the name.
+                let shown = match library.and_then(|l| target.strip_prefix(l).ok()) {
+                    Some(relative) => relative.display().to_string(),
+                    None => target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                };
+                let style = if plan.problem.is_some() { Style::new().dark_gray().crossed_out() } else { Style::new().cyan() };
+                lines.push(Line::from(vec!["    → ".cyan(), Span::styled(shown, style)]));
+            }
+            if let Some(problem) = &plan.problem {
+                // A copy that can't be made gets no tags either.
+                let copying = app.naming.as_ref().is_some_and(|n| n.mode == crate::config::FileMode::Copy)
+                    && !file.copied;
+                let what = if copying { "not copying, tags not saved" } else { "not moving" };
+                lines.push(Line::from(format!("    ⚠ {problem}, {what}")).red());
+            }
+            if open {
+                for line in app.file_diff(plan.file) {
+                    // Names as in the tag panel: fields tuvok doesn't
+                    // interpret under their stored name, in magenta italic.
+                    let (sign, field, color) = match line {
+                        DiffLine::Removed(f) => ("-", f, Color::Red),
+                        DiffLine::Added(f) => ("+", f, Color::Green),
+                    };
+                    let name = if field.native {
+                        Span::styled(field.name, Style::new().fg(color))
+                    } else {
+                        field.name.magenta().italic()
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("      {sign} "), Style::new().fg(color)),
+                        name,
+                        Span::styled(format!(": {}", field.value), Style::new().fg(color)),
+                    ]));
+                }
+            }
+            lines
         })
         .collect();
 
-    let title = format!(" Save {} files? ", app.modified_count());
+    let moving = plans.iter().filter(|p| p.target.is_some()).count();
+    let mut title = format!(" Save {} files", plans.len());
+    if moving > 0 {
+        let verb = match app.naming.as_ref().map(|n| n.mode) {
+            Some(crate::config::FileMode::Copy) => "copying",
+            Some(crate::config::FileMode::Move) => "moving",
+            _ => "renaming",
+        };
+        title.push_str(&format!(" · {verb} {moving}"));
+        if let Some(library) = library {
+            title.push_str(&format!(" into {}", library.display()));
+        }
+    }
+    title.push(' ');
     let block = Block::bordered()
         .title(title)
-        .title_bottom(" y save · n cancel · j/k scroll ")
+        .title_bottom(" y save · Esc cancel · Enter details · a all details ")
         .border_style(Style::new().fg(Color::Cyan));
-    let inner_width = block.inner(popup).width;
-    let paragraph = Paragraph::new(lines).block(block).wrap(Wrap { trim: false });
-    // `line_count` includes the borders, like the popup height.
-    let max_scroll = paragraph.line_count(inner_width).saturating_sub(popup.height as usize);
-    let scroll = scroll.min(u16::try_from(max_scroll).unwrap_or(u16::MAX));
+    let height = block.inner(popup).height as usize;
+    let start: usize = items[..*cursor].iter().map(Vec::len).sum();
+    let end = start + items.get(*cursor).map_or(0, Vec::len);
+    let lines: Vec<Line> = items.into_iter().flatten().collect();
+    let mut offset = *offset;
+    if start < offset {
+        offset = start;
+    } else if end > offset + height {
+        offset = start.min(end - height);
+    }
+    offset = offset.min(lines.len().saturating_sub(height));
     frame.render_widget(Clear, popup);
-    frame.render_widget(paragraph.scroll((scroll, 0)), popup);
-    scroll
+    frame.render_widget(Paragraph::new(lines).block(block).scroll((offset as u16, 0)), popup);
+    if let Mode::ConfirmSave { offset: kept, .. } = &mut app.mode {
+        *kept = offset;
+    }
 }
 
 /// The release picker: candidates with the facts that tell editions apart.

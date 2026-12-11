@@ -304,7 +304,7 @@ pub fn run(config: &Config, paths: &[PathBuf], release: Option<&str>) -> Result<
         }
     }
     edit::sort_by_track(&mut entries);
-    edit::run_album(entries, Some(update.album), Some(Box::new(source)), errors.len())
+    edit::run_album(entries, Some(update.album), Some(Box::new(source)), config.file_naming(), errors.len())
 }
 
 /// Removes what an import doesn't keep by default: fields tuvok doesn't
@@ -460,6 +460,7 @@ impl ImportSource {
                 })
                 .collect(),
             multi_disc,
+            release_comment: release.disambiguation.clone().unwrap_or_default(),
             warnings: self.warnings.clone(),
         };
         AlbumUpdate { album, files }

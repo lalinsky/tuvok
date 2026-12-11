@@ -3,6 +3,8 @@ mod edit;
 mod formats;
 mod import;
 mod metadata;
+mod naming;
+mod script;
 mod tags;
 
 use std::fs;
@@ -28,6 +30,19 @@ enum Command {
         /// Use this MusicBrainz release (URL or MBID) instead of searching
         #[arg(long)]
         release: Option<String>,
+        /// What saving does with the files, instead of files.mode in the
+        /// configuration
+        #[arg(long, value_name = "MODE", conflicts_with_all = ["copy", "move_files"])]
+        files: Option<config::FileMode>,
+        /// Copy the files into the library (same as --files copy)
+        #[arg(long, conflicts_with = "move_files")]
+        copy: bool,
+        /// Move the files into the library (same as --files move)
+        #[arg(long = "move", id = "move_files")]
+        move_files: bool,
+        /// The library folder, instead of files.library in the configuration
+        #[arg(long, value_name = "DIR")]
+        library: Option<PathBuf>,
     },
     /// Edit tags by hand
     Edit {
@@ -75,9 +90,20 @@ fn collect_all(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let config = config::load()?;
+    let mut config = config::load()?;
     match cli.command {
-        Command::Import { paths, release } => {
+        Command::Import {
+            paths,
+            release,
+            files,
+            copy,
+            move_files,
+            library,
+        } => {
+            let mode = files
+                .or(copy.then_some(config::FileMode::Copy))
+                .or(move_files.then_some(config::FileMode::Move));
+            config.files.override_with(mode, library)?;
             let files = collect_all(&paths)?;
             import::run(&config, &files, release.as_deref())?;
         }
