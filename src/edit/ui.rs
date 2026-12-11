@@ -4,7 +4,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{Block, Clear, Gauge, List, ListItem, ListState, Padding, Paragraph, Row, Table, TableState, Wrap};
 
 use super::input::Input;
 use super::textdiff::{self, Piece};
@@ -26,6 +26,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     match app.mode {
         Mode::ConfirmSave { .. } => draw_confirm_save(frame, app),
         Mode::ConfirmQuit { .. } => draw_confirm_quit(frame, app),
+        Mode::Saving(_) => draw_saving(frame, app),
         Mode::Warnings => draw_warnings(frame, app),
         Mode::Help { .. } => draw_help(frame, app),
         Mode::Picker { .. } => draw_picker(frame, app),
@@ -1182,6 +1183,29 @@ fn draw_warnings(frame: &mut Frame, app: &App) {
         .border_style(Style::new().fg(Color::Red));
     frame.render_widget(Clear, popup);
     frame.render_widget(Paragraph::new(text).block(block).wrap(Wrap { trim: false }), popup);
+}
+
+/// How far saving got, and the file being saved.
+fn draw_saving(frame: &mut Frame, app: &App) {
+    let Mode::Saving(saving) = &app.mode else { return };
+    let total = saving.plans.len();
+    let name = saving.plans.get(saving.done).map(|p| app.files[p.file].display.as_str()).unwrap_or_default();
+    let popup = centered(frame.area(), 64, 5);
+    let block = Block::bordered()
+        .title(" Saving ")
+        .border_style(Style::new().fg(Color::Cyan))
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(popup);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+    let [file, _, bar] = Layout::vertical([Constraint::Length(1); 3]).areas(inner);
+    frame.render_widget(Line::from(name.to_string()), file);
+    let gauge = Gauge::default()
+        .ratio(if total == 0 { 1.0 } else { saving.done as f64 / total as f64 })
+        .label(format!("{} of {total}", saving.done))
+        .gauge_style(Style::new().fg(Color::Cyan).bg(Color::DarkGray))
+        .use_unicode(true);
+    frame.render_widget(gauge, bar);
 }
 
 fn draw_confirm_quit(frame: &mut Frame, app: &App) {

@@ -11,6 +11,17 @@ use crate::naming::Naming;
 
 use super::{App, FileEntry};
 
+/// Saving under way, one file at a time.
+#[derive(Default)]
+pub struct Saving {
+    pub plans: Vec<FilePlan>,
+    /// How many of `plans` are done.
+    pub done: usize,
+    result: SaveResult,
+    /// Folders files were moved out of, removed at the end if empty.
+    left: Vec<PathBuf>,
+}
+
 /// How files are renamed, moved or copied when saving.
 #[derive(Debug, Clone)]
 pub struct FileNaming {
@@ -139,79 +150,111 @@ impl App {
     }
 
     /// Writes tags and moves, renames or copies files. Copies get the new
-    /// tags and the originals stay as they were.
+    /// tags and the originals stay as they were. All at once, for tests;
+    /// the editor saves one file at a time.
+    #[cfg(test)]
     pub fn save(&mut self) -> SaveResult {
-        let plans = self.plan();
-        let (library, copy) = match &self.naming {
-            Some(n) => (n.library.clone(), n.mode == FileMode::Copy),
-            None => (None, false),
-        };
-        let root = self.source_root.clone();
-        let mut result = SaveResult::default();
-        let mut left: Vec<PathBuf> = Vec::new();
-        for plan in plans {
-            let file = &mut self.files[plan.file];
-            // A copy saving made is moved when its name changes, so it
-            // doesn't leave a stale copy behind.
-            let copy = copy && !file.copied;
-            let target = match (plan.target, plan.problem) {
-                (Some(_), Some(problem)) if copy => {
-                    result.errors.push(format!("{}: not copied, {problem}", file.display));
-                    continue;
-                }
-                (Some(_), Some(problem)) => {
-                    result.errors.push(format!("{}: not moved, {problem}", file.display));
-                    None
-                }
-                (target, _) => target,
-            };
-            // A copy is made first and gets the tags; the original is left
-            // alone.
-            if copy && let Some(target) = &target {
-                if let Err(err) = place(&file.path, target, true) {
-                    result.errors.push(format!("{}: cannot copy to {}: {err}", file.display, target.display()));
-                    continue;
-                }
-                file.display = display_after_move(file, target, library.as_deref());
-                file.path = target.clone();
-                file.copied = true;
-                result.placed += 1;
-            }
-            if plan.changes > 0 {
-                if let Err(err) = crate::formats::save(&file.path, file.format, &file.original, &file.metadata) {
-                    result.errors.push(format!("{err:#}"));
-                    continue;
-                }
-                file.original = file.metadata.clone();
-                result.tagged += 1;
-            }
-            if !copy && let Some(target) = target {
-                match place(&file.path, &target, false) {
-                    Ok(()) => {
-                        if let Some(dir) = file.path.parent() {
-                            left.push(dir.to_path_buf());
-                        }
-                        file.display = display_after_move(file, &target, library.as_deref());
-                        file.path = target;
-                        result.placed += 1;
-                    }
-                    Err(err) => {
-                        result.errors.push(format!("{}: cannot move to {}: {err}", file.display, target.display()))
-                    }
-                }
+        let mut saving = self.start_save();
+        loop {
+            if let Some(result) = self.save_next(&mut saving) {
+                return result;
             }
         }
+    }
+
+    /// Starts saving, one file at a time with `save_next`, so progress can
+    /// be shown in between.
+    pub fn start_save(&self) -> Saving {
+        Saving {
+            plans: self.plan(),
+            done: 0,
+            result: SaveResult::default(),
+            left: Vec::new(),
+        }
+    }
+
+    /// Saves the next file, and when all are done, removes the folders
+    /// they left empty and returns what saving did.
+    pub fn save_next(&mut self, saving: &mut Saving) -> Option<SaveResult> {
+        if let Some(plan) = saving.plans.get(saving.done) {
+            self.save_file(plan, &mut saving.result, &mut saving.left);
+            saving.done += 1;
+            if saving.done < saving.plans.len() {
+                return None;
+            }
+        }
+        let mut left = std::mem::take(&mut saving.left);
         left.sort();
         left.dedup();
+        let library = self.naming.as_ref().and_then(|n| n.library.clone());
         // Folders a copy left in the library are cleaned up within it.
         for dir in left {
             let root = match &library {
                 Some(library) if dir.starts_with(library) => library,
-                _ => &root,
+                _ => &self.source_root,
             };
             remove_empty_dirs(&dir, root, library.as_deref());
         }
-        result
+        Some(std::mem::take(&mut saving.result))
+    }
+
+    /// Writes one file's tags and places it, adding the folder a moved
+    /// file left to `left`.
+    fn save_file(&mut self, plan: &FilePlan, result: &mut SaveResult, left: &mut Vec<PathBuf>) {
+        let (library, copy) = match &self.naming {
+            Some(n) => (n.library.clone(), n.mode == FileMode::Copy),
+            None => (None, false),
+        };
+        let file = &mut self.files[plan.file];
+        // A copy saving made is moved when its name changes, so it
+        // doesn't leave a stale copy behind.
+        let copy = copy && !file.copied;
+        let target = match (&plan.target, &plan.problem) {
+            (Some(_), Some(problem)) if copy => {
+                result.errors.push(format!("{}: not copied, {problem}", file.display));
+                return;
+            }
+            (Some(_), Some(problem)) => {
+                result.errors.push(format!("{}: not moved, {problem}", file.display));
+                None
+            }
+            (target, _) => target.clone(),
+        };
+        // A copy is made first and gets the tags; the original is left
+        // alone.
+        if copy && let Some(target) = &target {
+            if let Err(err) = place(&file.path, target, true) {
+                result.errors.push(format!("{}: cannot copy to {}: {err}", file.display, target.display()));
+                return;
+            }
+            file.display = display_after_move(file, target, library.as_deref());
+            file.path = target.clone();
+            file.copied = true;
+            result.placed += 1;
+        }
+        if plan.changes > 0 {
+            if let Err(err) = crate::formats::save(&file.path, file.format, &file.original, &file.metadata) {
+                result.errors.push(format!("{err:#}"));
+                return;
+            }
+            file.original = file.metadata.clone();
+            result.tagged += 1;
+        }
+        if !copy && let Some(target) = target {
+            match place(&file.path, &target, false) {
+                Ok(()) => {
+                    if let Some(dir) = file.path.parent() {
+                        left.push(dir.to_path_buf());
+                    }
+                    file.display = display_after_move(file, &target, library.as_deref());
+                    file.path = target;
+                    result.placed += 1;
+                }
+                Err(err) => {
+                    result.errors.push(format!("{}: cannot move to {}: {err}", file.display, target.display()))
+                }
+            }
+        }
     }
 }
 
@@ -469,6 +512,30 @@ mod tests {
         assert_eq!(app.files[0].path, library.join("Song.flac"));
         // No temporary file is left.
         assert_eq!(std::fs::read_dir(&library).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn saves_one_file_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let files: Vec<_> = ["a", "b"].iter().map(|n| dir.path().join(format!("in/{n}.flac"))).collect();
+        std::fs::create_dir_all(dir.path().join("in")).unwrap();
+        for file in &files {
+            std::fs::write(file, "audio").unwrap();
+        }
+        let library = dir.path().join("library");
+        let mut app = App::new(vec![entry(&files[0], "A"), entry(&files[1], "B")]);
+        app.naming = Some(naming(FileMode::Copy, Some(&library), "%title%"));
+        let mut saving = app.start_save();
+        assert_eq!(saving.plans.len(), 2);
+        assert_eq!(app.save_next(&mut saving), None);
+        assert_eq!(saving.done, 1);
+        assert!(library.join("A.flac").exists() && !library.join("B.flac").exists());
+        let result = app.save_next(&mut saving);
+        assert_eq!(result, Some(SaveResult { tagged: 0, placed: 2, errors: vec![] }));
+
+        // With nothing to save, it's done at once.
+        let mut saving = app.start_save();
+        assert_eq!(app.save_next(&mut saving), Some(SaveResult::default()));
     }
 
     #[test]
