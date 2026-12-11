@@ -80,12 +80,14 @@ pub fn load(path: &Path) -> Result<(Format, Metadata)> {
 
 /// Writes the metadata to the file. `original` is the metadata as it was
 /// loaded, used to leave unchanged values alone where a format needs that.
+/// The tags are written to a copy that then replaces the file, so a failed
+/// write never leaves a damaged file.
 pub fn save(path: &Path, format: Format, original: &Metadata, metadata: &Metadata) -> Result<()> {
-    match format {
+    crate::fsutil::replace(path, |path| match format {
         Format::Mp3 => save_mp3(path, original, metadata),
         Format::Mp4 => save_mp4(path, original, metadata),
         _ => save_vorbis(path, format, metadata),
-    }
+    })
     .with_context(|| format!("cannot write {}", path.display()))
 }
 

@@ -1,6 +1,7 @@
 mod config;
 mod edit;
 mod formats;
+mod fsutil;
 mod import;
 mod metadata;
 mod naming;

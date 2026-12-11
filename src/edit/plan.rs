@@ -7,6 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::config::FileMode;
+use crate::fsutil::{sync_dir, temp_path};
 use crate::naming::Naming;
 
 use super::{App, FileEntry};
@@ -347,20 +348,8 @@ fn remove_or_undo(from: &Path, to: &Path) -> io::Result<()> {
     })
 }
 
-/// Makes a folder's entries durable, where the platform allows.
-fn sync_dir(path: &Path) {
-    if let Some(dir) = path.parent()
-        && let Ok(dir) = File::open(dir)
-    {
-        let _ = dir.sync_all();
-    }
-}
-
 fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
-    // A short name, so it fits wherever the real name does.
-    static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let temp = to.with_file_name(format!(".tuvok-{}-{n}.tmp", std::process::id()));
+    let temp = temp_path(to);
     let mut out = File::options().write(true).create_new(true).open(&temp)?;
     // From here on the temporary file is ours to remove.
     let mut write = || -> io::Result<()> {
