@@ -124,8 +124,11 @@ struct FingerprintResults {
 
 /// Looks up fingerprints, returning the matches for each one in order.
 /// `progress` is called with the number of fingerprints looked up so far.
+/// The application key, and the user's key if there is one, are sent as
+/// headers rather than parameters.
 pub fn lookup(
     agent: &ureq::Agent,
+    user_key: Option<&str>,
     fingerprints: &[Fingerprint],
     mut progress: impl FnMut(usize),
 ) -> Result<Vec<Vec<Match>>> {
@@ -135,7 +138,6 @@ pub fn lookup(
             thread::sleep(REQUEST_INTERVAL);
         }
         let mut form: Vec<(String, String)> = vec![
-            ("client".into(), CLIENT_KEY.into()),
             ("meta".into(), "recordings releases tracks".into()),
             ("format".into(), "json".into()),
             ("batch".into(), "1".into()),
@@ -145,8 +147,11 @@ pub fn lookup(
             form.push((format!("fingerprint.{i}"), fp.fingerprint.clone()));
         }
         // Errors come with a JSON body explaining them, also for HTTP 4xx.
-        let mut http = agent
-            .post(LOOKUP_URL)
+        let mut request = agent.post(LOOKUP_URL).header("Acoustid-App-Key", CLIENT_KEY);
+        if let Some(key) = user_key {
+            request = request.header("Acoustid-User-Key", key);
+        }
+        let mut http = request
             .send_form(form.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .context("AcoustID lookup failed")?;
         let code = http.status().as_u16();

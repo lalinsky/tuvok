@@ -24,6 +24,7 @@ use crate::edit::{
     self, AlbumInfo, AlbumSource, AlbumUpdate, CandidateRow, FileEntry, FileUpdate, MatchSignal, MissingTrack,
     TrackLabel,
 };
+use crate::config::Config;
 use crate::metadata::Metadata;
 use matching::{Assignment, FileInfo, TrackInfo};
 use musicbrainz::Release;
@@ -165,7 +166,7 @@ fn release_summary(release: &Release) -> String {
     parts.join(" · ")
 }
 
-pub fn run(paths: &[PathBuf], release: Option<&str>) -> Result<()> {
+pub fn run(config: &Config, paths: &[PathBuf], release: Option<&str>) -> Result<()> {
     let forced_release = release.map(musicbrainz::parse_release_id).transpose()?;
 
     if Command::new("fpcalc").arg("-version").output().is_err() {
@@ -191,7 +192,7 @@ pub fn run(paths: &[PathBuf], release: Option<&str>) -> Result<()> {
     // `None` for files that weren't looked up.
     let mut matches: Vec<Option<Vec<acoustid::Match>>> = vec![None; entries.len()];
     let fps: Vec<acoustid::Fingerprint> = known.iter().filter_map(|&i| fingerprints[i].clone()).collect();
-    match acoustid::lookup(&agent, &fps, |n| progress(&format!("Looking up {n}/{}", fps.len()))) {
+    match acoustid::lookup(&agent, config.acoustid.user_key.as_deref(), &fps, |n| progress(&format!("Looking up {n}/{}", fps.len()))) {
         Ok(results) => {
             for (&i, mut result) in known.iter().zip(results) {
                 result.retain(|m| m.score >= MIN_ACOUSTID_SCORE);

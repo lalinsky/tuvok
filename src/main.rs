@@ -1,3 +1,4 @@
+mod config;
 mod edit;
 mod formats;
 mod import;
@@ -74,10 +75,11 @@ fn collect_all(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let config = config::load()?;
     match cli.command {
         Command::Import { paths, release } => {
             let files = collect_all(&paths)?;
-            import::run(&files, release.as_deref())?;
+            import::run(&config, &files, release.as_deref())?;
         }
         Command::Edit { paths } => {
             let files = collect_all(&paths)?;
