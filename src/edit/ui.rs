@@ -7,12 +7,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap};
 
 use super::input::Input;
-use super::{App, CandidateRow, DiffLine, Focus, MissingTrack, Mode, RowValue, TagRow, TrackLabel};
+use super::{App, CandidateRow, DiffField, DiffLine, Focus, MissingTrack, Mode, RowValue, TagRow, TrackLabel};
 use crate::{metadata, tags};
-
-const HELP: &str = "space select · A all · e edit · E edit multi-line · a add · d remove · u revert · s save · q quit";
-const IMPORT_HELP: &str =
-    "space select · A all · e edit · a add · d remove · u revert · r release · o open release · s save · q quit";
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let [header, body, footer] =
@@ -26,7 +22,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_footer(frame, app, footer);
 
     match app.mode {
-        Mode::ConfirmSave { scroll } => draw_confirm_save(frame, app, scroll),
+        Mode::ConfirmSave { scroll } => {
+            // Keep the scroll position within the text, so scrolling back
+            // up responds right away.
+            let scroll = draw_confirm_save(frame, app, scroll);
+            app.mode = Mode::ConfirmSave { scroll };
+        }
         Mode::ConfirmQuit => draw_confirm_quit(frame, app),
         Mode::Warnings => draw_warnings(frame, app),
         Mode::Picker { .. } => draw_picker(frame, app),
@@ -552,11 +553,28 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         Mode::EditValue { .. } => Line::from(" Enter apply · Esc cancel · separate values with ;").dark_gray(),
         _ => match &app.status {
             Some(status) => Line::from(format!(" {status}")).yellow(),
-            None if app.album.is_some() => Line::from(format!(" {IMPORT_HELP}")).dark_gray(),
-            None => Line::from(format!(" {HELP}")).dark_gray(),
+            None => Line::from(format!(" {}", help(app))).dark_gray(),
         },
     };
     frame.render_widget(line, area);
+}
+
+/// The keys that do something where the focus is: the pane's own keys
+/// first, then the ones that work everywhere.
+fn help(app: &App) -> String {
+    let mut keys: Vec<&str> = match app.focus {
+        Focus::Files => vec!["space select", "A all", "Enter tags"],
+        Focus::Tags => vec!["e edit", "E edit multi-line", "a add", "d remove", "u revert"],
+    };
+    // The release keys are listed with the tracks, though they work anywhere.
+    if app.album.is_some() && app.focus == Focus::Files {
+        keys.extend(["r release", "o open release"]);
+        if app.album.as_ref().is_some_and(|a| !a.warnings.is_empty()) {
+            keys.push("w warnings");
+        }
+    }
+    keys.extend(["Tab switch", "s save", "q quit"]);
+    keys.join(" · ")
 }
 
 fn draw_text_editor(frame: &mut Frame, app: &mut App) {
@@ -596,17 +614,35 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
     )
 }
 
-fn draw_confirm_save(frame: &mut Frame, app: &App, scroll: u16) {
+/// Draws the save confirmation. Returns the scroll position, limited so the
+/// last line of the diff is at the bottom at most.
+fn draw_confirm_save(frame: &mut Frame, app: &App, scroll: u16) -> u16 {
     let area = frame.area();
     let popup = centered(area, area.width.saturating_sub(8).max(40), area.height.saturating_sub(4).max(10));
 
     let lines: Vec<Line> = app
         .diff()
         .into_iter()
-        .map(|(kind, text)| match kind {
-            DiffLine::File => Line::from(text).bold(),
-            DiffLine::Removed => Line::from(format!("  - {text}")).red(),
-            DiffLine::Added => Line::from(format!("  + {text}")).green(),
+        .map(|line| {
+            // Names as in the tag panel: fields tuvok doesn't interpret
+            // under their stored name, in magenta italic.
+            let field = |sign: &str, field: DiffField, color: Color| {
+                let name = if field.native {
+                    Span::styled(field.name, Style::new().fg(color))
+                } else {
+                    field.name.magenta().italic()
+                };
+                Line::from(vec![
+                    Span::styled(format!("  {sign} "), Style::new().fg(color)),
+                    name,
+                    Span::styled(format!(": {}", field.value), Style::new().fg(color)),
+                ])
+            };
+            match line {
+                DiffLine::File(name) => Line::from(name).bold(),
+                DiffLine::Removed(f) => field("-", f, Color::Red),
+                DiffLine::Added(f) => field("+", f, Color::Green),
+            }
         })
         .collect();
 
@@ -615,12 +651,14 @@ fn draw_confirm_save(frame: &mut Frame, app: &App, scroll: u16) {
         .title(title)
         .title_bottom(" y save · n cancel · j/k scroll ")
         .border_style(Style::new().fg(Color::Cyan));
-    let paragraph = Paragraph::new(lines)
-        .block(block)
-        .wrap(Wrap { trim: false })
-        .scroll((scroll, 0));
+    let inner_width = block.inner(popup).width;
+    let paragraph = Paragraph::new(lines).block(block).wrap(Wrap { trim: false });
+    // `line_count` includes the borders, like the popup height.
+    let max_scroll = paragraph.line_count(inner_width).saturating_sub(popup.height as usize);
+    let scroll = scroll.min(u16::try_from(max_scroll).unwrap_or(u16::MAX));
     frame.render_widget(Clear, popup);
-    frame.render_widget(paragraph, popup);
+    frame.render_widget(paragraph.scroll((scroll, 0)), popup);
+    scroll
 }
 
 /// The release picker: candidates with the facts that tell editions apart.

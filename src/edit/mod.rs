@@ -779,6 +779,9 @@ impl App {
                 KeyCode::Up | KeyCode::Char('k') => Mode::ConfirmSave { scroll: scroll.saturating_sub(1) },
                 KeyCode::PageDown => Mode::ConfirmSave { scroll: scroll.saturating_add(10) },
                 KeyCode::PageUp => Mode::ConfirmSave { scroll: scroll.saturating_sub(10) },
+                KeyCode::Home => Mode::ConfirmSave { scroll: 0 },
+                // Limited to the end when drawn.
+                KeyCode::End => Mode::ConfirmSave { scroll: u16::MAX },
                 _ => Mode::ConfirmSave { scroll },
             },
             Mode::ConfirmQuit => match key.code {
@@ -957,10 +960,10 @@ impl App {
     }
 
     /// Lines describing the pending changes, per modified file.
-    pub fn diff(&self) -> Vec<(DiffLine, String)> {
+    pub fn diff(&self) -> Vec<DiffLine> {
         let mut lines = Vec::new();
         for file in self.files.iter().filter(|f| f.is_modified()) {
-            lines.push((DiffLine::File, file.display.clone()));
+            lines.push(DiffLine::File(file.display.clone()));
             let mut seen = HashSet::new();
             let mut names: Vec<&str> = file
                 .original
@@ -968,18 +971,25 @@ impl App {
                 .chain(file.metadata.names())
                 .filter(|n| seen.insert(*n))
                 .collect();
-            names.sort_by_key(|name| metadata::field_sort_key(name));
+            // In the tag panel's order: fields tuvok doesn't interpret last.
+            names.sort_by_key(|name| (!tags::is_native(name), metadata::field_sort_key(name)));
             for name in names {
                 let old = file.original.get(name);
                 let new = file.metadata.get(name);
                 if old == new {
                     continue;
                 }
+                let native = tags::is_native(name);
+                let field = |values: &[String]| DiffField {
+                    name: if native { name.to_string() } else { file.format.stored_name(name) },
+                    native,
+                    value: metadata::join_values(values),
+                };
                 if let Some(old) = old {
-                    lines.push((DiffLine::Removed, format!("{name}: {}", metadata::join_values(old))));
+                    lines.push(DiffLine::Removed(field(old)));
                 }
                 if let Some(new) = new {
-                    lines.push((DiffLine::Added, format!("{name}: {}", metadata::join_values(new))));
+                    lines.push(DiffLine::Added(field(new)));
                 }
             }
         }
@@ -1013,11 +1023,19 @@ fn is_multiline_field(name: &str) -> bool {
     name == "lyrics" || name.starts_with("lyrics:")
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum DiffLine {
-    File,
-    Removed,
-    Added,
+    File(String),
+    Removed(DiffField),
+    Added(DiffField),
+}
+
+/// A field in the save diff, named like in the tag panel.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DiffField {
+    pub name: String,
+    pub native: bool,
+    pub value: String,
 }
 
 #[cfg(test)]
@@ -1103,10 +1121,20 @@ mod tests {
         assert_eq!(
             app.diff(),
             vec![
-                (DiffLine::File, "1.flac".to_string()),
-                (DiffLine::Removed, "title: One".to_string()),
-                (DiffLine::Added, "title: Uno".to_string()),
+                DiffLine::File("1.flac".to_string()),
+                DiffLine::Removed(DiffField { name: "title".into(), native: true, value: "One".into() }),
+                DiffLine::Added(DiffField { name: "title".into(), native: true, value: "Uno".into() }),
             ]
+        );
+    }
+
+    #[test]
+    fn diff_uses_stored_names() {
+        let mut app = App::new(vec![entry("1.flac", &[("album_artist", &["X"])])]);
+        app.files[0].metadata.remove("album_artist");
+        assert_eq!(
+            app.diff()[1],
+            DiffLine::Removed(DiffField { name: "ALBUM_ARTIST".into(), native: false, value: "X".into() })
         );
     }
 
