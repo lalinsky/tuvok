@@ -21,8 +21,9 @@
 //!
 //! Limitations of lofty: when reading, it keeps only one frame per URL frame
 //! ID, `TXXX` description, or `USLT`/`COMM` language and description, and it
-//! parses date frames into timestamps, so dates are normalized and files with
-//! dates it can't parse can't be opened.
+//! parses date frames into timestamps, so dates are normalized. Files with
+//! dates it can't parse, or empty ones, can't be read completely (see
+//! `Reading`).
 
 use std::borrow::Cow;
 

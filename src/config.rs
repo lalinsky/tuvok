@@ -9,6 +9,9 @@
 //! mode = "move"          # "off" (default), "rename", "move" or "copy"
 //! library = "~/Music"    # where "move" and "copy" put files
 //! naming = "$if2(%albumartist%,%artist%)/%album%/$num(%tracknumber%,2) %title%"
+//!
+//! [tags]
+//! keep_unknown = false   # whether import keeps fields tuvok doesn't know
 //! ```
 
 use std::path::PathBuf;
@@ -26,6 +29,7 @@ const USER_KEY_VAR: &str = "TUVOK_ACOUSTID_USER_KEY";
 pub struct Config {
     pub acoustid: AcoustId,
     pub files: Files,
+    pub tags: Tags,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -33,6 +37,15 @@ pub struct Config {
 pub struct AcoustId {
     /// The user's API key from acoustid.org.
     pub user_key: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Tags {
+    /// Whether import keeps the fields tuvok doesn't interpret, like other
+    /// taggers' leftovers. Files are then read completely or not at all,
+    /// so that nothing else is lost either.
+    pub keep_unknown: bool,
 }
 
 /// What happens to files when saving.
@@ -167,6 +180,12 @@ fn expand_home(path: &std::path::Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_keep_unknown() {
+        assert!(!parse("").unwrap().tags.keep_unknown);
+        assert!(parse("[tags]\nkeep_unknown = true\n").unwrap().tags.keep_unknown);
+    }
 
     #[test]
     fn parses_user_key() {

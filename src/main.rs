@@ -117,7 +117,9 @@ fn main() -> Result<()> {
         }
         Command::Edit { paths } => {
             let files = collect_all(&paths)?;
-            let (entries, errors) = edit::load_files(&files);
+            // Edit changes only what the user changes, so it needs everything
+            // else read to keep it.
+            let (entries, errors) = edit::load_files(&files, false);
             if entries.is_empty() {
                 for error in &errors {
                     eprintln!("{error}");
