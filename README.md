@@ -73,12 +73,26 @@ by hand.
 
 ## Installing
 
-You need Rust and Chromaprint's `fpcalc` (on Debian and Ubuntu, the
-`libchromaprint-tools` package).
+On Linux and macOS (x86_64 or arm64), this installs tuvok, and
+Chromaprint's `fpcalc` unless you have it already, into `~/.local/bin`,
+which needs to be on your PATH:
+
+```
+curl -fsSL https://raw.githubusercontent.com/lalinsky/tuvok/main/install.sh | sh
+```
+
+`TUVOK_INSTALL_DIR` installs elsewhere, and `TUVOK_VERSION` installs a
+given release instead of the latest.
+
+To build it yourself, you need Rust:
 
 ```
 cargo install --path .
 ```
+
+tuvok then needs Chromaprint's `fpcalc` on your PATH (on Debian and
+Ubuntu, the `libchromaprint-tools` package), unless you only use
+`--no-scan`.
 
 FLAC, Ogg Vorbis, Opus, MP3 and M4A files are supported.
 

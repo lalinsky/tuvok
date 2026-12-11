@@ -175,8 +175,8 @@ pub fn run(config: &Config, paths: &[PathBuf], release: Option<&str>, lookup: bo
 
     if lookup && Command::new("fpcalc").arg("-version").output().is_err() {
         bail!(
-            "cannot run fpcalc; install Chromaprint (e.g. the libchromaprint-tools package), \
-             or import with --no-scan"
+            "cannot run fpcalc; install Chromaprint (e.g. the libchromaprint-tools package, \
+             or with tuvok's install.sh), or import with --no-scan"
         );
     }
 

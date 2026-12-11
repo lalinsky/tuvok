@@ -1,0 +1,97 @@
+# Builds tuvok for Linux and macOS. A pushed v* tag also publishes the
+# builds as a GitHub release, which install.sh downloads from. Started by
+# hand, it only builds.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux builds are static (musl), to run on any distribution.
+          - name: linux-x86_64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          - name: macos-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+          - name: macos-x86_64
+            os: macos-15
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_PROFILE_RELEASE_STRIP: "true"
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag matches the version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "${GITHUB_REF_NAME#v}" != "$version" ]; then
+            echo "Tag $GITHUB_REF_NAME doesn't match version $version in Cargo.toml"
+            exit 1
+          fi
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+          rustup default stable
+      - name: Install musl
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Check the build
+        run: |
+          binary=target/${{ matrix.target }}/release/tuvok
+          file "$binary"
+          if [ "$RUNNER_OS" = Linux ]; then
+            file "$binary" | grep -q "static" || { echo "not statically linked"; exit 1; }
+          fi
+          # The x86_64 macOS build can't run on the arm64 runner without
+          # Rosetta, which may not be there.
+          if [ "${{ matrix.target }}" != x86_64-apple-darwin ]; then
+            "$binary" --version
+          fi
+      - name: Package
+        env:
+          COPYFILE_DISABLE: "1"
+        run: |
+          dir=tuvok-${{ matrix.name }}
+          mkdir "$dir"
+          cp target/${{ matrix.target }}/release/tuvok README.md COPYING "$dir/"
+          tar czf "$dir.tar.gz" "$dir"
+          shasum -a 256 "$dir.tar.gz" > "$dir.tar.gz.sha256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tuvok-${{ matrix.name }}
+          path: tuvok-${{ matrix.name }}.tar.gz*
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat tuvok-*.tar.gz.sha256 > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --title "tuvok ${GITHUB_REF_NAME#v}" --generate-notes tuvok-*.tar.gz SHA256SUMS
