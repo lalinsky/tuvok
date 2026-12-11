@@ -50,6 +50,13 @@ enum Command {
         #[arg(long)]
         no_scan: bool,
     },
+    /// Compare tuvok's fingerprints with fpcalc's (debug builds only)
+    #[cfg(all(feature = "builtin-fingerprint", debug_assertions))]
+    #[command(hide = true)]
+    CompareFingerprints {
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
     /// Edit tags by hand
     Edit {
         /// Audio files or directories (searched recursively)
@@ -113,6 +120,10 @@ fn main() -> Result<()> {
             config.files.override_with(mode, library)?;
             let files = collect_all(&paths)?;
             import::run(&config, &files, release.as_deref(), !no_scan)?;
+        }
+        #[cfg(all(feature = "builtin-fingerprint", debug_assertions))]
+        Command::CompareFingerprints { paths } => {
+            import::fingerprint::compare(&collect_all(&paths)?)?;
         }
         Command::Edit { paths } => {
             let files = collect_all(&paths)?;

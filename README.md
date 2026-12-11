@@ -48,7 +48,8 @@ under the cursor. On the right are the tags that will be written.
 
 ## How it works
 
-`tuvok import` fingerprints the files with `fpcalc`, looks them up on
+`tuvok import` fingerprints the files with
+[Chromaprint](https://acoustid.org/chromaprint), looks them up on
 AcoustID, and fetches the candidate releases from MusicBrainz. Each
 candidate is scored by matching files to tracks one to one, using the
 fingerprints, track lengths, track numbers and titles. The best release
@@ -73,8 +74,9 @@ by hand.
 
 ## Installing
 
-You need Rust and Chromaprint's `fpcalc` (on Debian and Ubuntu, the
-`libchromaprint-tools` package).
+You need Rust. FLAC, MP3 and Ogg Vorbis files are fingerprinted by tuvok
+itself; Opus and M4A files with Chromaprint's `fpcalc` (on Debian and
+Ubuntu, the `libchromaprint-tools` package).
 
 ```
 cargo install --path .
@@ -135,6 +137,44 @@ $num(%tracknumber%,2) $if(%_multiartist%,%artist% - ,)%title%
 
 `--files`, `--copy`, `--move` and `--library` override the `[files]`
 settings for one run, and `TUVOK_ACOUSTID_USER_KEY` overrides the key.
+
+## Development
+
+```
+cargo build
+cargo test
+cargo clippy --all-targets
+```
+
+`cargo build --no-default-features` builds tuvok without its own
+fingerprinting, so that `fpcalc` fingerprints all files. In debug builds,
+`tuvok compare-fingerprints PATHS...` compares tuvok's fingerprints with
+fpcalc's.
+
+tuvok is built on these crates:
+
+- [lofty](https://crates.io/crates/lofty) reads and writes the tags
+- [symphonia](https://crates.io/crates/symphonia) decodes audio, and
+  [chromaprint-next](https://crates.io/crates/chromaprint-next)
+  fingerprints it
+- [ureq](https://crates.io/crates/ureq), [serde](https://crates.io/crates/serde)
+  and [serde_json](https://crates.io/crates/serde_json) talk to AcoustID
+  and MusicBrainz
+- [ratatui](https://crates.io/crates/ratatui) and
+  [ratatui-textarea](https://crates.io/crates/ratatui-textarea) draw the
+  interface
+- [pathfinding](https://crates.io/crates/pathfinding) matches files to
+  tracks (Kuhn–Munkres), and [strsim](https://crates.io/crates/strsim)
+  compares titles
+- [unicode-normalization](https://crates.io/crates/unicode-normalization),
+  [unicode-segmentation](https://crates.io/crates/unicode-segmentation)
+  and [unicode-width](https://crates.io/crates/unicode-width) compare and
+  lay out text
+- [clap](https://crates.io/crates/clap) parses the command line,
+  [toml](https://crates.io/crates/toml) the configuration, and
+  [regex](https://crates.io/crates/regex) is used by the naming script
+- [anyhow](https://crates.io/crates/anyhow) for errors, and
+  [tempfile](https://crates.io/crates/tempfile) in tests
 
 ## License
 

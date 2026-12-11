@@ -6,6 +6,7 @@
 //! MusicBrainz tags as pending changes. Files are not moved yet.
 
 mod acoustid;
+pub(crate) mod fingerprint;
 mod matching;
 mod mbtags;
 mod musicbrainz;
@@ -13,7 +14,6 @@ mod musicbrainz;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -54,7 +54,7 @@ fn progress(text: &str) {
 }
 
 /// Fingerprints the files in parallel. Returns the fingerprints and the
-/// errors for files fpcalc couldn't read.
+/// errors for files that couldn't be fingerprinted.
 fn fingerprint_all(files: &[FileEntry]) -> (Vec<Option<acoustid::Fingerprint>>, Vec<String>) {
     let errors = std::sync::Mutex::new(Vec::new());
     let done = AtomicUsize::new(0);
@@ -69,7 +69,7 @@ fn fingerprint_all(files: &[FileEntry]) -> (Vec<Option<acoustid::Fingerprint>>, 
                 loop {
                     let i = next.fetch_add(1, Ordering::SeqCst);
                     let Some(file) = files.get(i) else { break };
-                    match acoustid::fingerprint(&file.path) {
+                    match fingerprint::fingerprint(&file.path) {
                         Ok(fp) => **slots[i].lock().unwrap() = Some(fp),
                         Err(err) => errors.lock().unwrap().push(format!("{}: {err:#}", file.display)),
                     }
@@ -81,14 +81,6 @@ fn fingerprint_all(files: &[FileEntry]) -> (Vec<Option<acoustid::Fingerprint>>, 
     });
     drop(slots);
     (results, errors.into_inner().unwrap())
-}
-
-/// The duration of a file from its audio properties, when fpcalc failed.
-fn file_duration(path: &std::path::Path) -> Option<f64> {
-    use lofty::file::AudioFile;
-    let file = lofty::read_from_path(path).ok()?;
-    let duration = file.properties().duration().as_secs_f64();
-    (duration > 0.0).then_some(duration)
 }
 
 fn signal_name(kind: matching::SignalKind) -> &'static str {
@@ -173,7 +165,8 @@ fn release_summary(release: &Release) -> String {
 pub fn run(config: &Config, paths: &[PathBuf], release: Option<&str>, lookup: bool) -> Result<()> {
     let forced_release = release.map(musicbrainz::parse_release_id).transpose()?;
 
-    if lookup && Command::new("fpcalc").arg("-version").output().is_err() {
+    #[cfg(not(feature = "builtin-fingerprint"))]
+    if lookup && std::process::Command::new("fpcalc").arg("-version").output().is_err() {
         bail!(
             "cannot run fpcalc; install Chromaprint (e.g. the libchromaprint-tools package), \
              or import with --no-scan"
@@ -233,7 +226,7 @@ pub fn run(config: &Config, paths: &[PathBuf], release: Option<&str>, lookup: bo
         .zip(&matches)
         .map(|((entry, fp), m)| {
             let stem = entry.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            let duration = if fp.is_none() { file_duration(&entry.path) } else { None };
+            let duration = if fp.is_none() { fingerprint::duration(&entry.path) } else { None };
             FileInfo::new(entry.original.clone(), stem, fp.as_ref(), duration, m.as_deref())
         })
         .collect();

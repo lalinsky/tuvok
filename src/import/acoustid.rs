@@ -1,7 +1,5 @@
-//! Fingerprinting with `fpcalc` and lookups on AcoustID.
+//! Lookups on AcoustID.
 
-use std::path::Path;
-use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
@@ -20,19 +18,6 @@ const REQUEST_INTERVAL: Duration = Duration::from_millis(350);
 pub struct Fingerprint {
     pub duration: f64,
     pub fingerprint: String,
-}
-
-/// Runs `fpcalc` on a file.
-pub fn fingerprint(path: &Path) -> Result<Fingerprint> {
-    let output = Command::new("fpcalc")
-        .arg("-json")
-        .arg(path)
-        .output()
-        .context("cannot run fpcalc (is Chromaprint installed?)")?;
-    if !output.status.success() {
-        bail!("fpcalc failed: {}", String::from_utf8_lossy(&output.stderr).trim());
-    }
-    serde_json::from_slice(&output.stdout).context("cannot parse fpcalc output")
 }
 
 #[derive(Debug, Clone, Deserialize)]
