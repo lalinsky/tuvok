@@ -180,7 +180,12 @@ pub fn run(config: &Config, paths: &[PathBuf], release: Option<&str>, lookup: bo
         );
     }
 
-    let (mut entries, errors) = edit::load_files(paths);
+    // Fields tuvok doesn't know are removed by default, so a file whose
+    // tags can't all be read is still imported, losing what can't be.
+    // Keeping unknown fields means keeping everything, so such a file is
+    // skipped then.
+    let keep_unknown = config.tags.keep_unknown;
+    let (mut entries, errors) = edit::load_files(paths, !keep_unknown);
     for error in &errors {
         eprintln!("skipped {error}");
     }
@@ -257,6 +262,7 @@ pub fn run(config: &Config, paths: &[PathBuf], release: Option<&str>, lookup: bo
     let mut source = ImportSource {
         client: musicbrainz::Client::new(agent),
         originals: entries.iter().map(|e| e.original.clone()).collect(),
+        keep_unknown,
         infos,
         candidates: ids
             .into_iter()
@@ -334,13 +340,15 @@ pub fn run(config: &Config, paths: &[PathBuf], release: Option<&str>, lookup: bo
     edit::run_album(entries, Some(update.album), Some(Box::new(source)), config.file_naming(), errors.len(), no_release)
 }
 
-/// Removes what an import doesn't keep by default: fields tuvok doesn't
-/// interpret (other taggers' leftovers like `ALBUM_ARTIST` or `TRACKC`),
-/// and fields with only empty values. `u` in the editor keeps them.
-fn remove_unwanted(metadata: &mut Metadata) {
+/// Removes what an import doesn't keep: fields with only empty values, and
+/// unless `keep_unknown`, fields tuvok doesn't interpret (other taggers'
+/// leftovers like `ALBUM_ARTIST` or `TRACKC`). `u` in the editor keeps them.
+fn remove_unwanted(metadata: &mut Metadata, keep_unknown: bool) {
     let unwanted: Vec<String> = metadata
         .iter()
-        .filter(|(name, values)| !crate::tags::is_native(name) || values.iter().all(|v| v.is_empty()))
+        .filter(|(name, values)| {
+            (!keep_unknown && !crate::tags::is_native(name)) || values.iter().all(|v| v.is_empty())
+        })
         .map(|(name, _)| name.to_string())
         .collect();
     for name in unwanted {
@@ -391,6 +399,8 @@ struct ImportSource {
     client: musicbrainz::Client,
     /// The files' tags as loaded.
     originals: Vec<Metadata>,
+    /// Whether fields tuvok doesn't know are kept.
+    keep_unknown: bool,
     infos: Vec<FileInfo>,
     candidates: Vec<Candidate>,
     /// The release in use; `None` until one is chosen, when import found
@@ -504,7 +514,7 @@ impl ImportSource {
                 let medium = &release.media[track.medium];
                 let tags = mbtags::track_metadata(release, medium, &medium.tracks[track.track]);
                 mbtags::apply(&mut base, &tags);
-                remove_unwanted(&mut base);
+                remove_unwanted(&mut base, self.keep_unknown);
                 track_label = Some(self.label(i, track, multi_disc).0);
             } else {
                 // Why no track fit: the evidence for the best one.
@@ -665,5 +675,26 @@ impl AlbumSource for ImportSource {
                 Ok(None)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_unwanted_keeps_unknown_fields_if_asked() {
+        let mut metadata = Metadata::new();
+        metadata.set("title", vec!["Title".into()]);
+        metadata.set("album", vec!["".into()]);
+        metadata.set("album_artist", vec!["Artist".into()]);
+        metadata.set("trackc", vec!["".into()]);
+
+        let mut kept = metadata.clone();
+        remove_unwanted(&mut kept, true);
+        assert_eq!(kept.iter().map(|(name, _)| name).collect::<Vec<_>>(), ["title", "album_artist"]);
+
+        remove_unwanted(&mut metadata, false);
+        assert_eq!(metadata.iter().map(|(name, _)| name).collect::<Vec<_>>(), ["title"]);
     }
 }

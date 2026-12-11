@@ -17,7 +17,7 @@ use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, Ke
 use ratatui::widgets::{ListState, TableState};
 use ratatui_textarea::TextArea;
 
-use crate::formats::{self, Format};
+use crate::formats::{self, Format, Reading};
 use crate::metadata::{self, Metadata};
 use crate::tags;
 use input::{Input, InputResult};
@@ -27,6 +27,8 @@ pub struct FileEntry {
     /// Path shown in the UI, relative to the common directory of all files.
     pub display: String,
     pub format: Format,
+    /// How the file was read, and so how saving reads it again.
+    pub reading: Reading,
     /// Tags as they are in the file.
     pub original: Metadata,
     /// Tags with the user's changes.
@@ -369,8 +371,9 @@ pub struct App {
 }
 
 /// Loads the files. Returns the loaded entries and errors for files that
-/// could not be loaded.
-pub fn load_files(paths: &[PathBuf]) -> (Vec<FileEntry>, Vec<String>) {
+/// could not be loaded. Files are read completely; with `lenient`, a file
+/// that can't be is read leniently instead of skipped.
+pub fn load_files(paths: &[PathBuf], lenient: bool) -> (Vec<FileEntry>, Vec<String>) {
     // Absolute, so paths compare with where saving puts files.
     let paths: Vec<PathBuf> = paths
         .iter()
@@ -380,7 +383,13 @@ pub fn load_files(paths: &[PathBuf]) -> (Vec<FileEntry>, Vec<String>) {
     let mut files = Vec::new();
     let mut errors = Vec::new();
     for path in &paths {
-        match formats::load(path) {
+        let mut reading = Reading::Complete;
+        let mut loaded = formats::load(path, reading);
+        if lenient && loaded.is_err() {
+            reading = Reading::Lenient;
+            loaded = formats::load(path, reading);
+        }
+        match loaded {
             Ok((format, metadata)) => {
                 let display = path
                     .strip_prefix(&root)
@@ -391,6 +400,7 @@ pub fn load_files(paths: &[PathBuf]) -> (Vec<FileEntry>, Vec<String>) {
                     path: path.clone(),
                     display,
                     format,
+                    reading,
                     original: metadata.clone(),
                     base: metadata.clone(),
                     metadata,
@@ -1516,6 +1526,32 @@ pub struct DiffField {
 mod tests {
     use super::*;
 
+    #[test]
+    fn load_files_reads_completely_or_leniently() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/test.flac");
+        let good = dir.path().join("good.flac");
+        let bad = dir.path().join("bad.flac");
+        std::fs::copy(&fixture, &good).unwrap();
+        // A value that isn't valid UTF-8.
+        let mut data = std::fs::read(&fixture).unwrap();
+        let at = data.windows(16).position(|w| w == b"CUSTOMKEY=custom").unwrap();
+        data[at + 10] = 0xff;
+        std::fs::write(&bad, data).unwrap();
+        let paths = [good.clone(), bad.clone()];
+
+        let (files, errors) = load_files(&paths, false);
+        assert_eq!(files.iter().map(|f| (&f.path, f.reading)).collect::<Vec<_>>(), [(&good, Reading::Complete)]);
+        assert_eq!(errors.len(), 1);
+
+        let (files, errors) = load_files(&paths, true);
+        assert_eq!(
+            files.iter().map(|f| (&f.path, f.reading)).collect::<Vec<_>>(),
+            [(&good, Reading::Complete), (&bad, Reading::Lenient)]
+        );
+        assert!(errors.is_empty());
+    }
+
     fn entry(name: &str, fields: &[(&str, &[&str])]) -> FileEntry {
         let mut metadata = Metadata::new();
         for (field, values) in fields {
@@ -1525,6 +1561,7 @@ mod tests {
             path: PathBuf::from(name),
             display: name.to_string(),
             format: Format::Flac,
+            reading: Reading::Complete,
             original: metadata.clone(),
             base: metadata.clone(),
             metadata,

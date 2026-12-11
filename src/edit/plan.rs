@@ -234,7 +234,7 @@ impl App {
             result.placed += 1;
         }
         if plan.changes > 0 {
-            if let Err(err) = crate::formats::save(&file.path, file.format, &file.original, &file.metadata) {
+            if let Err(err) = crate::formats::save(&file.path, file.format, file.reading, &file.original, &file.metadata) {
                 result.errors.push(format!("{err:#}"));
                 return;
             }
@@ -420,6 +420,7 @@ mod tests {
             path: path.to_path_buf(),
             display: path.file_name().unwrap().to_string_lossy().into_owned(),
             format: crate::formats::Format::Flac,
+            reading: crate::formats::Reading::Complete,
             original: metadata.clone(),
             base: metadata.clone(),
             metadata,

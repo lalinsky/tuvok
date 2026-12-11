@@ -58,9 +58,9 @@ MusicBrainz release or release group URL there.
 
 Nothing is written until you save. Tags Tuvok doesn't know (leftovers
 from other taggers, like `ALBUM_ARTIST` or `TRACKC`) are marked for
-removal on import, and you can keep any of them. Before saving, you get
-an overview of what will happen to each file: which tags change and
-where it goes.
+removal on import, and you can keep any of them, or all of them with
+`keep_unknown` in the configuration. Before saving, you get an overview
+of what will happen to each file: which tags change and where it goes.
 
 With `--no-scan`, the files aren't fingerprinted. The release is the one
 in their MusicBrainz tags, if they were tagged before; otherwise you
@@ -69,7 +69,11 @@ starts. Files are then matched to tracks by their tags and lengths, and
 you can match any of them by hand with `m`.
 
 `tuvok edit` opens the same editor without the matching, for fixing tags
-by hand.
+by hand. It changes only what you change, so it skips files whose tags
+it can't read completely (like values that aren't valid text, or empty
+or malformed dates in MP3s), as saving them would lose what it couldn't
+read. Import, which replaces the tags anyway, reads what it can from
+such files, unless `keep_unknown` is set.
 
 ## Installing
 
@@ -149,6 +153,11 @@ $if2(%albumartist%,%artist%)/
 $if($gt(%totaldiscs%,1),Disc %discnumber%/,)
 $num(%tracknumber%,2) $if(%_multiartist%,%artist% - ,)%title%
 '''
+
+[tags]
+# Whether import keeps tags Tuvok doesn't know instead of removing them.
+# Files are then read completely or skipped, so nothing else is lost.
+keep_unknown = false
 ```
 
 `--files`, `--copy`, `--move` and `--library` override the `[files]`

@@ -51,6 +51,27 @@ impl Format {
     }
 }
 
+/// How much of a file's tags must be read for it to load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reading {
+    /// All of them, or the file fails to load, so that saving keeps what
+    /// it doesn't change (but see the limitations of lofty in `id3`).
+    Complete,
+    /// What can be read. Data that can't, like a value that isn't valid
+    /// text, is left out and is gone after saving. MP4 files are always
+    /// read completely.
+    Lenient,
+}
+
+impl Reading {
+    fn mode(self) -> ParsingMode {
+        match self {
+            Reading::Complete => ParsingMode::Strict,
+            Reading::Lenient => ParsingMode::BestAttempt,
+        }
+    }
+}
+
 /// Detects the format from the file contents.
 pub fn detect(path: &Path) -> Result<Format> {
     let probe = Probe::open(path)?.guess_file_type()?;
@@ -65,12 +86,12 @@ pub fn detect(path: &Path) -> Result<Format> {
     }
 }
 
-pub fn load(path: &Path) -> Result<(Format, Metadata)> {
+pub fn load(path: &Path, reading: Reading) -> Result<(Format, Metadata)> {
     let format = detect(path)?;
     let metadata = match format {
-        Format::Mp3 => load_mp3(path),
+        Format::Mp3 => load_mp3(path, reading),
         Format::Mp4 => load_mp4(path),
-        _ => with_vorbis_comments(path, format, |tag| {
+        _ => with_vorbis_comments(path, format, reading, |tag| {
             Ok(tag.map(|tag| vorbis::from_items(tag.items())).unwrap_or_default())
         }),
     }
@@ -80,34 +101,35 @@ pub fn load(path: &Path) -> Result<(Format, Metadata)> {
 
 /// Writes the metadata to the file. `original` is the metadata as it was
 /// loaded, used to leave unchanged values alone where a format needs that.
-/// The tags are written to a copy that then replaces the file, so a failed
-/// write never leaves a damaged file.
-pub fn save(path: &Path, format: Format, original: &Metadata, metadata: &Metadata) -> Result<()> {
+/// `reading` must be how the file was loaded. The tags are written to a
+/// copy that then replaces the file, so a failed write never leaves a
+/// damaged file.
+pub fn save(path: &Path, format: Format, reading: Reading, original: &Metadata, metadata: &Metadata) -> Result<()> {
     crate::fsutil::replace(path, |path| match format {
-        Format::Mp3 => save_mp3(path, original, metadata),
+        Format::Mp3 => save_mp3(path, reading, original, metadata),
         Format::Mp4 => save_mp4(path, original, metadata),
-        _ => save_vorbis(path, format, metadata),
+        _ => save_vorbis(path, format, reading, metadata),
     })
     .with_context(|| format!("cannot write {}", path.display()))
 }
 
 /// Parse options for MP3. Implicit conversions are kept on, so ID3v2.3
 /// `TYER`/`TDAT`/`TIME` are combined into `TDRC`.
-fn mp3_parse_options() -> ParseOptions {
-    ParseOptions::new()
+fn mp3_parse_options(reading: Reading) -> ParseOptions {
+    ParseOptions::new().parsing_mode(reading.mode())
 }
 
-fn load_mp3(path: &Path) -> Result<Metadata> {
+fn load_mp3(path: &Path, reading: Reading) -> Result<Metadata> {
     let mut file = File::open(path)?;
-    let mp3 = MpegFile::read_from(&mut file, mp3_parse_options())?;
+    let mp3 = MpegFile::read_from(&mut file, mp3_parse_options(reading))?;
     Ok(mp3.id3v2().map(|tag| id3::from_frames(tag)).unwrap_or_default())
 }
 
 /// Updates the ID3v2 tag and writes it as ID3v2.4. ID3v1 and APE tags are
 /// left as they are.
-fn save_mp3(path: &Path, original: &Metadata, metadata: &Metadata) -> Result<()> {
+fn save_mp3(path: &Path, reading: Reading, original: &Metadata, metadata: &Metadata) -> Result<()> {
     let mut file = File::open(path)?;
-    let mut mp3 = MpegFile::read_from(&mut file, mp3_parse_options())?;
+    let mut mp3 = MpegFile::read_from(&mut file, mp3_parse_options(reading))?;
     drop(file);
     match mp3.id3v2_mut() {
         Some(tag) => id3::update_tag(tag, original, metadata)?,
@@ -157,13 +179,15 @@ fn write_options() -> WriteOptions {
 fn with_vorbis_comments<T>(
     path: &Path,
     format: Format,
+    reading: Reading,
     f: impl FnOnce(Option<&VorbisComments>) -> Result<T>,
 ) -> Result<T> {
     let mut file = File::open(path)?;
+    let options = parse_options().parsing_mode(reading.mode());
     match format {
-        Format::Flac => f(FlacFile::read_from(&mut file, parse_options())?.vorbis_comments()),
-        Format::OggVorbis => f(Some(VorbisFile::read_from(&mut file, parse_options())?.vorbis_comments())),
-        Format::Opus => f(Some(OpusFile::read_from(&mut file, parse_options())?.vorbis_comments())),
+        Format::Flac => f(FlacFile::read_from(&mut file, options)?.vorbis_comments()),
+        Format::OggVorbis => f(Some(VorbisFile::read_from(&mut file, options)?.vorbis_comments())),
+        Format::Opus => f(Some(OpusFile::read_from(&mut file, options)?.vorbis_comments())),
         Format::Mp3 | Format::Mp4 => unreachable!("not a Vorbis comment format"),
     }
 }
@@ -180,11 +204,12 @@ fn update_vorbis_comments(tag: &mut VorbisComments, metadata: &Metadata) {
     }
 }
 
-fn save_vorbis(path: &Path, format: Format, metadata: &Metadata) -> Result<()> {
+fn save_vorbis(path: &Path, format: Format, reading: Reading, metadata: &Metadata) -> Result<()> {
     let mut file = File::open(path)?;
+    let options = parse_options().parsing_mode(reading.mode());
     match format {
         Format::Flac => {
-            let mut flac = FlacFile::read_from(&mut file, parse_options())?;
+            let mut flac = FlacFile::read_from(&mut file, options)?;
             match flac.vorbis_comments_mut() {
                 Some(tag) => update_vorbis_comments(tag, metadata),
                 None => {
@@ -197,13 +222,13 @@ fn save_vorbis(path: &Path, format: Format, metadata: &Metadata) -> Result<()> {
             flac.save_to_path(path, write_options())?;
         }
         Format::OggVorbis => {
-            let mut ogg = VorbisFile::read_from(&mut file, parse_options())?;
+            let mut ogg = VorbisFile::read_from(&mut file, options)?;
             update_vorbis_comments(ogg.vorbis_comments_mut(), metadata);
             drop(file);
             ogg.save_to_path(path, write_options())?;
         }
         Format::Opus => {
-            let mut opus = OpusFile::read_from(&mut file, parse_options())?;
+            let mut opus = OpusFile::read_from(&mut file, options)?;
             update_vorbis_comments(opus.vorbis_comments_mut(), metadata);
             drop(file);
             opus.save_to_path(path, write_options())?;
@@ -234,7 +259,7 @@ mod tests {
     fn round_trip(name: &str, expected_format: Format) {
         let (_dir, path) = copy_fixture(name);
 
-        let (format, mut metadata) = load(&path).unwrap();
+        let (format, mut metadata) = load(&path, Reading::Complete).unwrap();
         let original = metadata.clone();
         assert_eq!(format, expected_format);
         assert_eq!(values(&metadata, "title"), ["Airbag"]);
@@ -246,9 +271,9 @@ mod tests {
         metadata.set("title", vec!["Paranoid Android".into()]);
         metadata.set("artists", vec!["A".into(), "B".into()]);
         metadata.remove("customkey");
-        save(&path, format, &original, &metadata).unwrap();
+        save(&path, format, Reading::Complete, &original, &metadata).unwrap();
 
-        let (_, reloaded) = load(&path).unwrap();
+        let (_, reloaded) = load(&path, Reading::Complete).unwrap();
         assert_eq!(reloaded, metadata);
         assert_eq!(values(&reloaded, "customkey"), Vec::<String>::new());
     }
@@ -271,7 +296,7 @@ mod tests {
     fn mp3_round_trip(name: &str, artists: &[&str]) {
         let (_dir, path) = copy_fixture(name);
 
-        let (format, mut metadata) = load(&path).unwrap();
+        let (format, mut metadata) = load(&path, Reading::Complete).unwrap();
         let original = metadata.clone();
         assert_eq!(format, Format::Mp3);
         assert_eq!(values(&metadata, "title"), ["Airbag"]);
@@ -292,14 +317,14 @@ mod tests {
         metadata.set("totaldiscs", vec!["2".into()]);
         metadata.set("discnumber", vec!["1".into()]);
         metadata.remove("CUSTOMKEY");
-        save(&path, format, &original, &metadata).unwrap();
+        save(&path, format, Reading::Complete, &original, &metadata).unwrap();
 
-        let (_, reloaded) = load(&path).unwrap();
+        let (_, reloaded) = load(&path, Reading::Complete).unwrap();
         assert_eq!(reloaded, metadata);
 
         // Frames outside the mapping are kept, and the tag is ID3v2.4.
         let mut file = File::open(&path).unwrap();
-        let mp3 = MpegFile::read_from(&mut file, mp3_parse_options()).unwrap();
+        let mp3 = MpegFile::read_from(&mut file, mp3_parse_options(Reading::Complete)).unwrap();
         let tag = mp3.id3v2().unwrap();
         for id in ["APIC", "POPM", "PRIV"] {
             assert!(tag.iter().any(|f| f.id_str() == id), "{id} missing");
@@ -311,7 +336,7 @@ mod tests {
     fn round_trip_mp4() {
         let (_dir, path) = copy_fixture("test.m4a");
 
-        let (format, mut metadata) = load(&path).unwrap();
+        let (format, mut metadata) = load(&path, Reading::Complete).unwrap();
         let original = metadata.clone();
         assert_eq!(format, Format::Mp4);
         assert_eq!(values(&metadata, "title"), ["Airbag"]);
@@ -334,9 +359,9 @@ mod tests {
         metadata.set("bpm", vec!["90".into()]);
         metadata.set("customkey", vec!["changed".into()]);
         metadata.remove("artists");
-        save(&path, format, &original, &metadata).unwrap();
+        save(&path, format, Reading::Complete, &original, &metadata).unwrap();
 
-        let (_, reloaded) = load(&path).unwrap();
+        let (_, reloaded) = load(&path, Reading::Complete).unwrap();
         assert_eq!(reloaded, metadata);
 
         // Atoms outside the mapping are kept, and freeform names keep their case.
@@ -382,10 +407,29 @@ mod tests {
         };
         assert_eq!(read_pictures(&path), 1);
 
-        let (format, mut metadata) = load(&path).unwrap();
+        let (format, mut metadata) = load(&path, Reading::Complete).unwrap();
         let original = metadata.clone();
         metadata.set("title", vec!["Changed".into()]);
-        save(&path, format, &original, &metadata).unwrap();
+        save(&path, format, Reading::Complete, &original, &metadata).unwrap();
         assert_eq!(read_pictures(&path), 1);
+    }
+
+    #[test]
+    fn unreadable_value_fails_complete_reading() {
+        let (_dir, path) = copy_fixture("test.flac");
+        // A value that isn't valid UTF-8, of the same length.
+        let mut data = std::fs::read(&path).unwrap();
+        let at = data.windows(16).position(|w| w == b"CUSTOMKEY=custom").unwrap();
+        data[at + 10] = 0xff;
+        std::fs::write(&path, data).unwrap();
+
+        assert!(load(&path, Reading::Complete).is_err());
+        let (format, metadata) = load(&path, Reading::Lenient).unwrap();
+        assert_eq!(values(&metadata, "title"), ["Airbag"]);
+        assert_eq!(values(&metadata, "customkey"), Vec::<String>::new());
+        save(&path, format, Reading::Lenient, &metadata, &metadata).unwrap();
+        let (_, reloaded) = load(&path, Reading::Complete).unwrap();
+        assert_eq!(values(&reloaded, "title"), ["Airbag"]);
+        assert!(!std::fs::read(&path).unwrap().windows(9).any(|w| w == b"CUSTOMKEY"));
     }
 }
