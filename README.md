@@ -73,6 +73,9 @@ by hand.
 
 ## Installing
 
+tuvok is alpha quality for now. It changes your files, so try it on
+copies first, or keep a backup of anything you import with it.
+
 On Linux (x86_64 or arm64) and macOS (Apple silicon), this installs tuvok, and
 Chromaprint's `fpcalc` unless you have it already, into `~/.local/bin`,
 which needs to be on your PATH:
