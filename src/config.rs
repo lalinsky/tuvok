@@ -201,9 +201,11 @@ mod tests {
         assert_eq!(config.files.mode, FileMode::Off);
         assert!(config.files.naming.is_some());
 
-        let config = parse("[files]\nmode = \"move\"\nlibrary = \"/music\"\nnaming = \"%title%\"\n").unwrap();
+        let library = if cfg!(windows) { "C:/music" } else { "/music" };
+        let config =
+            parse(&format!("[files]\nmode = \"move\"\nlibrary = \"{library}\"\nnaming = \"%title%\"\n")).unwrap();
         assert_eq!(config.files.mode, FileMode::Move);
-        assert_eq!(config.files.library, Some(PathBuf::from("/music")));
+        assert_eq!(config.files.library, Some(PathBuf::from(library)));
 
         let err = |text: &str| format!("{:#}", parse(text).unwrap_err());
         assert!(err("[files]\nmode = \"move\"\n").contains("needs a library folder"));
@@ -211,8 +213,9 @@ mod tests {
 
         let mut files = parse("").unwrap().files;
         assert!(files.override_with(Some(FileMode::Copy), None).is_err());
-        files.override_with(Some(FileMode::Copy), Some(PathBuf::from("/lib"))).unwrap();
-        assert_eq!((files.mode, files.library.as_deref()), (FileMode::Copy, Some(std::path::Path::new("/lib"))));
+        let lib = if cfg!(windows) { "C:/lib" } else { "/lib" };
+        files.override_with(Some(FileMode::Copy), Some(PathBuf::from(lib))).unwrap();
+        assert_eq!((files.mode, files.library.as_deref()), (FileMode::Copy, Some(std::path::Path::new(lib))));
         assert!(err("[files]\nmode = \"link\"\n").contains("unknown variant"));
         assert!(err("[files]\nnaming = \"$foo()\"\n").contains("files.naming: 1:1: unknown function $foo"));
         assert!(err("[files]\nlibrary = \"music\"\n").contains("absolute"));

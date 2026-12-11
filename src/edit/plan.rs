@@ -482,7 +482,8 @@ mod tests {
         let target = library.join("Artist/Album/Song.flac");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "audio");
         assert_eq!(app.files[0].path, target);
-        assert_eq!(app.files[0].display, "Artist/Album/Song.flac");
+        // Compared as paths, as Windows separates names with `\`.
+        assert_eq!(Path::new(&app.files[0].display), Path::new("Artist/Album/Song.flac"));
         // The emptied album folder goes, but nothing above it.
         assert!(!source.exists());
         assert!(dir.path().join("in").exists());
