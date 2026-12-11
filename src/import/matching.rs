@@ -29,8 +29,38 @@ pub struct FileInfo {
     pub fingerprinted: bool,
     /// Whether the fingerprint was looked up on AcoustID.
     pub looked_up: bool,
-    /// Recording MBIDs from AcoustID, with the match score.
-    pub recordings: Vec<(String, f64)>,
+    /// Recordings AcoustID links the fingerprint to.
+    pub recordings: Vec<Linked>,
+}
+
+/// A recording AcoustID links a fingerprint to, through one of the
+/// AcoustID tracks it matches.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Linked {
+    pub id: String,
+    /// How well the fingerprint matches the AcoustID track, 0 to 1.
+    pub score: f64,
+    /// How many submissions link the track to the recording.
+    pub sources: u32,
+    /// The most submissions any recording of the track has.
+    pub best_sources: u32,
+}
+
+impl Linked {
+    /// How much AcoustID supports the file being the recording, 0 to 1:
+    /// the match score, less for a link with fewer submissions than the
+    /// track's best one. AcoustID is crowd-sourced, and a link made by a
+    /// few submissions against hundreds may be a mistake, or a less
+    /// common edition. The square root keeps two well-supported links,
+    /// like an album and a single version, both counting.
+    pub fn support(&self) -> f64 {
+        // With so few submissions, the counts tell nothing.
+        const MIN_SOURCES: u32 = 10;
+        if self.best_sources < MIN_SOURCES {
+            return self.score;
+        }
+        self.score * (f64::from(self.sources) / f64::from(self.best_sources)).sqrt()
+    }
 }
 
 impl FileInfo {
@@ -42,12 +72,21 @@ impl FileInfo {
         duration: Option<f64>,
         matches: Option<&[acoustid::Match]>,
     ) -> Self {
-        let mut recordings: Vec<(String, f64)> = Vec::new();
+        // A recording linked through several AcoustID tracks keeps its
+        // best-supported link.
+        let mut recordings: Vec<Linked> = Vec::new();
         for m in matches.unwrap_or_default() {
             for recording in &m.recordings {
-                match recordings.iter_mut().find(|(id, _)| *id == recording.id) {
-                    Some((_, score)) => *score = score.max(m.score),
-                    None => recordings.push((recording.id.clone(), m.score)),
+                let link = Linked {
+                    id: recording.id.clone(),
+                    score: m.score,
+                    sources: recording.sources,
+                    best_sources: m.best_sources(),
+                };
+                match recordings.iter_mut().find(|l| l.id == link.id) {
+                    Some(l) if link.support() > l.support() => *l = link,
+                    Some(_) => {}
+                    None => recordings.push(link),
                 }
             }
         }
@@ -152,8 +191,15 @@ pub fn pair_signals(file: &FileInfo, track: &TrackInfo, multi_disc: bool) -> Vec
     } else if file.recordings.is_empty() {
         ("unknown to AcoustID".to_string(), 0.0)
     } else {
-        match file.recordings.iter().find(|(id, _)| *id == track.recording) {
-            Some((_, s)) => (format!("AcoustID {s:.2}"), 6.0 * s),
+        match file.recordings.iter().find(|l| l.id == track.recording) {
+            Some(link) => {
+                let sources = match (link.sources, link.best_sources) {
+                    (_, 0) => String::new(),
+                    (n, best) if n == best => format!(" · {n} sources"),
+                    (n, best) => format!(" · {n} vs {best} sources"),
+                };
+                (format!("AcoustID {:.2}{sources}", link.score), 6.0 * link.support())
+            }
             None => ("different recording".to_string(), -2.0),
         }
     };
@@ -436,9 +482,10 @@ mod tests {
         // only fits track 1, so A goes to track 2.
         let tracks = [track(1, "Song", 200.0), track(2, "Song (reprise)", 202.0)];
         let mut a = file("Song", "", 201.0);
-        a.recordings = vec![("rec1".into(), 0.9), ("rec2".into(), 0.85)];
+        let link = |id: &str, score| Linked { id: id.into(), score, sources: 0, best_sources: 0 };
+        a.recordings = vec![link("rec1", 0.9), link("rec2", 0.85)];
         let mut b = file("Song", "", 200.0);
-        b.recordings = vec![("rec1".into(), 0.9)];
+        b.recordings = vec![link("rec1", 0.9)];
         let result = assign(&[a, b], &tracks);
         assert_eq!(result.files[0].map(|(t, _)| t), Some(1));
         assert_eq!(result.files[1].map(|(t, _)| t), Some(0));
@@ -494,6 +541,7 @@ mod tests {
             vec![Match {
                 score: 1.0,
                 recordings: vec![Recording {
+                    sources: 1,
                     id: "r1".into(),
                     releases: vec![release("single", 4), release("album", 13)],
                 }],
@@ -501,6 +549,7 @@ mod tests {
             vec![Match {
                 score: 1.0,
                 recordings: vec![Recording {
+                    sources: 1,
                     id: "r2".into(),
                     releases: vec![release("album", 13)],
                 }],
@@ -508,6 +557,26 @@ mod tests {
         ];
         let files = vec![FileInfo::default(), FileInfo::default()];
         assert_eq!(candidate_releases(&files, &matches), ["album", "single"]);
+    }
+
+    #[test]
+    fn weakly_supported_links_count_less() {
+        use acoustid::{Match, Recording};
+        let recording = |id: &str, sources| Recording { id: id.into(), releases: vec![], sources };
+        // rec2 is weaker on the first AcoustID track, but on its own track
+        // it's the best link, and that one counts.
+        let matches = [
+            Match { score: 1.0, recordings: vec![recording("rec1", 400), recording("rec2", 100)] },
+            Match { score: 0.6, recordings: vec![recording("rec2", 30)] },
+            Match { score: 1.0, recordings: vec![recording("rec3", 400), recording("rec4", 25)] },
+        ];
+        let mut f = FileInfo::new(Metadata::new(), "Song".into(), None, Some(200.0), Some(&matches));
+        f.fingerprinted = true;
+        let fingerprint = |t| pair_signals(&f, &track(t, "Song", 200.0), false)[0].clone();
+        assert_eq!((fingerprint(1).file.as_str(), fingerprint(1).score), ("AcoustID 1.00 · 400 sources", 6.0));
+        assert_eq!(fingerprint(2).file, "AcoustID 0.60 · 30 sources");
+        assert!((fingerprint(2).score - 3.6).abs() < 1e-9);
+        assert_eq!((fingerprint(4).file.as_str(), fingerprint(4).score), ("AcoustID 1.00 · 25 vs 400 sources", 1.5));
     }
 
     #[test]

@@ -40,6 +40,16 @@ pub struct Recording {
     pub id: String,
     #[serde(default)]
     pub releases: Vec<Release>,
+    /// How many submissions link the fingerprint to the recording.
+    #[serde(default)]
+    pub sources: u32,
+}
+
+impl Match {
+    /// The most submissions any recording of this AcoustID track has.
+    pub fn best_sources(&self) -> u32 {
+        self.recordings.iter().map(|r| r.sources).max().unwrap_or(0)
+    }
 }
 
 /// A release as AcoustID describes it: enough to list it before fetching
@@ -138,7 +148,7 @@ pub fn lookup(
             thread::sleep(REQUEST_INTERVAL);
         }
         let mut form: Vec<(String, String)> = vec![
-            ("meta".into(), "recordings releases tracks".into()),
+            ("meta".into(), "recordings releases tracks sources".into()),
             ("format".into(), "json".into()),
             ("batch".into(), "1".into()),
         ];
@@ -173,3 +183,4 @@ pub fn lookup(
     }
     Ok(matches)
 }
+
