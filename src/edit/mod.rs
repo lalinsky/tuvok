@@ -145,7 +145,7 @@ pub trait AlbumSource {
     /// The candidates, best first.
     fn candidates(&self) -> Vec<CandidateRow>;
     /// The index of the release in use; `None` until one is chosen, when
-    /// importing without AcoustID.
+    /// import found none to start with.
     fn current(&self) -> Option<usize>;
     /// Switches to a candidate, fetching it if needed.
     fn select(&mut self, index: usize) -> Result<AlbumUpdate>;
@@ -320,8 +320,9 @@ pub enum Mode {
         filtering: bool,
         paste: Option<Input>,
     },
-    /// Asking for the release, when import has none: AcoustID wasn't used
-    /// or found nothing.
+    /// Asking for the release, when import found none to start with: the
+    /// AcoustID lookup failed or found nothing, the files weren't scanned
+    /// and their tags name none, or none could be fetched.
     AskRelease {
         input: Input,
         /// Why the last release given couldn't be used.

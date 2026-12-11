@@ -1085,7 +1085,7 @@ fn draw_ask_release(frame: &mut Frame, app: &App) {
     let suggested = app.source.as_ref().map_or(0, |s| s.candidates().len());
     let mut bottom = String::from(" Enter use it · ");
     if suggested > 0 {
-        bottom.push_str(&format!("Tab releases from tags ({suggested}) · "));
+        bottom.push_str(&format!("Tab suggested releases ({suggested}) · "));
     }
     bottom.push_str("Esc look at the files · Ctrl-C quit ");
     let block = Block::bordered()

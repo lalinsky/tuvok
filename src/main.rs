@@ -43,11 +43,12 @@ enum Command {
         /// The library folder, instead of files.library in the configuration
         #[arg(long, value_name = "DIR")]
         library: Option<PathBuf>,
-        /// Don't fingerprint the files or look them up on AcoustID; give the
-        /// release with --release, or choose it once tuvok starts. Files
-        /// are matched to tracks by their tags and lengths.
+        /// Don't fingerprint the files or look them up on AcoustID; the
+        /// release is the one in the files' MusicBrainz tags, the one given
+        /// with --release, or chosen once tuvok starts. Files are matched
+        /// to tracks by their tags and lengths.
         #[arg(long)]
-        no_acoustid: bool,
+        no_scan: bool,
     },
     /// Edit tags by hand
     Edit {
@@ -104,14 +105,14 @@ fn main() -> Result<()> {
             copy,
             move_files,
             library,
-            no_acoustid,
+            no_scan,
         } => {
             let mode = files
                 .or(copy.then_some(config::FileMode::Copy))
                 .or(move_files.then_some(config::FileMode::Move));
             config.files.override_with(mode, library)?;
             let files = collect_all(&paths)?;
-            import::run(&config, &files, release.as_deref(), !no_acoustid)?;
+            import::run(&config, &files, release.as_deref(), !no_scan)?;
         }
         Command::Edit { paths } => {
             let files = collect_all(&paths)?;

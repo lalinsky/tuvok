@@ -167,16 +167,16 @@ fn release_summary(release: &Release) -> String {
 }
 
 /// Imports an album. Without `lookup`, the files aren't fingerprinted or
-/// looked up on AcoustID, and the release is the given one, or chosen in
-/// the release picker; files are matched to its tracks by their tags and
-/// lengths.
+/// looked up on AcoustID: the release is the given one, or one named in
+/// the files' tags, or the user is asked for it. Files are matched to its
+/// tracks by their tags and lengths.
 pub fn run(config: &Config, paths: &[PathBuf], release: Option<&str>, lookup: bool) -> Result<()> {
     let forced_release = release.map(musicbrainz::parse_release_id).transpose()?;
 
     if lookup && Command::new("fpcalc").arg("-version").output().is_err() {
         bail!(
             "cannot run fpcalc; install Chromaprint (e.g. the libchromaprint-tools package), \
-             or import with --no-acoustid"
+             or import with --no-scan"
         );
     }
 
@@ -205,8 +205,7 @@ pub fn run(config: &Config, paths: &[PathBuf], release: Option<&str>, lookup: bo
     let fps: Vec<acoustid::Fingerprint> = known.iter().filter_map(|&i| fingerprints[i].clone()).collect();
     // Why there's no release to start with, if there isn't; the user is
     // then asked for one.
-    let mut no_release = (!lookup && forced_release.is_none())
-        .then(|| "AcoustID isn't used (--no-acoustid), so tuvok needs the release from you.".to_string());
+    let mut no_release = None;
     if lookup {
         match acoustid::lookup(&agent, config.acoustid.user_key.as_deref(), &fps, |n| progress(&format!("Looking up {n}/{}", fps.len()))) {
             Ok(results) => {
@@ -239,7 +238,8 @@ pub fn run(config: &Config, paths: &[PathBuf], release: Option<&str>, lookup: bo
         })
         .collect();
 
-    // Candidates: the given release first, then what AcoustID found.
+    // Candidates: the given release first, then what the tags and
+    // AcoustID name.
     let found: Vec<Vec<acoustid::Match>> = matches.iter().map(|m| m.clone().unwrap_or_default()).collect();
     let mut ids = matching::candidate_releases(&infos, &found);
     if let Some(id) = &forced_release {
@@ -247,7 +247,11 @@ pub fn run(config: &Config, paths: &[PathBuf], release: Option<&str>, lookup: bo
         ids.insert(0, id.clone());
     }
     if ids.is_empty() && no_release.is_none() {
-        no_release = Some("AcoustID found no releases for these files.".into());
+        no_release = Some(if lookup {
+            "AcoustID found no releases for these files.".into()
+        } else {
+            "The files weren't scanned (--no-scan), and their tags name no release.".into()
+        });
     }
     let summaries = acoustid_releases(&found);
     let mut source = ImportSource {
@@ -270,7 +274,8 @@ pub fn run(config: &Config, paths: &[PathBuf], release: Option<&str>, lookup: bo
     // Fetch the best candidates and score each by matching files to tracks.
     // A candidate that can't be fetched is replaced by the next one. Others
     // are fetched when chosen in the release picker.
-    // Without AcoustID, releases from the files' tags are only suggested.
+    // When the AcoustID lookup failed, releases from the files' tags are
+    // only suggested.
     let limit = match (forced_release.is_some(), no_release.is_some()) {
         (true, _) => 1,
         (false, false) => MAX_CANDIDATES,
@@ -313,7 +318,7 @@ pub fn run(config: &Config, paths: &[PathBuf], release: Option<&str>, lookup: bo
         Some(&(best, _)) => source.select(best)?,
         // The user is asked for the release.
         None => {
-            no_release.get_or_insert_with(|| "None of the releases found could be fetched from MusicBrainz.".into());
+            no_release.get_or_insert_with(|| "None of the candidate releases could be fetched from MusicBrainz.".into());
             source.no_release()
         }
     };
@@ -388,8 +393,8 @@ struct ImportSource {
     originals: Vec<Metadata>,
     infos: Vec<FileInfo>,
     candidates: Vec<Candidate>,
-    /// The release in use; `None` until one is chosen, when importing
-    /// without AcoustID.
+    /// The release in use; `None` until one is chosen, when import found
+    /// none to start with.
     current: Option<usize>,
     warnings: Vec<String>,
 }
