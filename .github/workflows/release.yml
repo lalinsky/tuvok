@@ -87,4 +87,4 @@ jobs:
         run: |
           cat tuvok-*.tar.gz.sha256 > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --title "tuvok ${GITHUB_REF_NAME#v}" --generate-notes tuvok-*.tar.gz SHA256SUMS
+            --title "tuvok ${GITHUB_REF_NAME#v}" --notes "" tuvok-*.tar.gz SHA256SUMS
