@@ -156,8 +156,11 @@ pub trait AlbumSource {
     /// each.
     fn track_choices(&self, file: usize) -> Vec<TrackChoice>;
     /// Matches a file to a track by hand, or to none. A file that was on
-    /// the track loses it.
+    /// the track gets the file's old one.
     fn assign(&mut self, file: usize, track: Option<usize>) -> AlbumUpdate;
+    /// Matches the files to the current release's tracks automatically
+    /// again, dropping the matches made by hand.
+    fn rematch(&mut self) -> AlbumUpdate;
 }
 
 /// Work to do after the next redraw, so the screen shows that it's happening.
@@ -302,6 +305,9 @@ pub enum Mode {
     ConfirmQuit,
     /// Showing the import warnings.
     Warnings,
+    /// Showing all keys, scrolled down by `offset` lines when they don't
+    /// fit.
+    Help { offset: usize },
     /// Choosing another release. `choice` indexes the rows that pass the
     /// filter; `paste` is the URL being entered.
     Picker {
@@ -541,12 +547,21 @@ impl App {
         self.mode = Mode::TrackPicker { file: file.source, choices, cursor, offset: 0 };
     }
 
-    /// Matches a file to a track, or none, keeping the cursor on it and
-    /// the selection as it was. `other` is the file that was on the track,
-    /// which gets the file's old track.
-    fn assign_track(&mut self, file: usize, track: Option<usize>, other: Option<usize>) {
+    /// Redoes the automatic matching for the current release, keeping the
+    /// cursor on the file it's on.
+    fn rematch(&mut self) {
         let Some(source) = self.source.as_mut() else { return };
-        let update = source.assign(file, track);
+        let update = source.rematch();
+        if let Some(file) = self.files.get(self.cursor()).map(|f| f.source) {
+            self.apply_in_place(update, file);
+        }
+        self.notice("Matched automatically again");
+    }
+
+    /// Takes new matches for the same release: the view stays as it is,
+    /// with the cursor on `file` and the same files selected, though the
+    /// files are sorted by track again.
+    fn apply_in_place(&mut self, update: AlbumUpdate, file: usize) {
         let selected: Vec<usize> = self.selected.iter().map(|&i| self.files[i].source).collect();
         self.apply_files(update);
         self.selected = (0..self.files.len()).filter(|&i| selected.contains(&self.files[i].source)).collect();
@@ -554,6 +569,15 @@ impl App {
             self.file_state.select(Some(index));
         }
         self.clamp_tag_cursor();
+    }
+
+    /// Matches a file to a track, or none, keeping the cursor on it and
+    /// the selection as it was. `other` is the file that was on the track,
+    /// which gets the file's old track.
+    fn assign_track(&mut self, file: usize, track: Option<usize>, other: Option<usize>) {
+        let Some(source) = self.source.as_mut() else { return };
+        let update = source.assign(file, track);
+        self.apply_in_place(update, file);
 
         let multi_disc = self.album.as_ref().is_some_and(|a| a.multi_disc);
         let name = |t: &TrackLabel| {
@@ -1082,6 +1106,14 @@ impl App {
                 _ => Mode::ConfirmQuit,
             },
             Mode::Warnings => Mode::Normal,
+            // Scrolls when it doesn't fit; drawing keeps the offset in range.
+            Mode::Help { offset } => match key.code {
+                KeyCode::Down | KeyCode::Char('j') => Mode::Help { offset: offset + 1 },
+                KeyCode::Up | KeyCode::Char('k') => Mode::Help { offset: offset.saturating_sub(1) },
+                KeyCode::PageDown => Mode::Help { offset: offset + 10 },
+                KeyCode::PageUp => Mode::Help { offset: offset.saturating_sub(10) },
+                _ => Mode::Normal,
+            },
             Mode::Picker {
                 rows,
                 choice,
@@ -1190,6 +1222,8 @@ impl App {
                 self.mode = Mode::Warnings;
             }
             KeyCode::Char('r') if self.source.is_some() => self.open_picker(),
+            KeyCode::Char('R') if self.source.is_some() => self.rematch(),
+            KeyCode::Char('?') => self.mode = Mode::Help { offset: 0 },
             KeyCode::Char('m') if self.source.is_some() && self.focus == Focus::Files => self.open_track_picker(),
             KeyCode::Char('o') if self.album.is_some() => {
                 let url = self.album.as_ref().map(|a| a.url.clone()).unwrap_or_default();
@@ -1671,6 +1705,10 @@ mod tests {
                 })
                 .collect()
         }
+        fn rematch(&mut self) -> AlbumUpdate {
+            self.on = vec![Some(2), Some(0), None];
+            self.update()
+        }
         fn assign(&mut self, file: usize, track: Option<usize>) -> AlbumUpdate {
             let old = self.on[file];
             if let Some(other) = self.on.iter().position(|&o| o.is_some() && o == track) {
@@ -1742,5 +1780,25 @@ mod tests {
         app.handle_key(KeyEvent::from(KeyCode::Char('m')));
         let Mode::TrackPicker { cursor, .. } = &app.mode else { panic!("no picker") };
         assert_eq!(*cursor, 1);
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+
+        // R goes back to the automatic matches, keeping the cursor on a
+        // and the selection on c.
+        app.handle_key(KeyEvent::from(KeyCode::Char('R')));
+        assert_eq!(order(&app), ["b.flac", "a.flac", "c.flac"]);
+        assert_eq!(app.files[1].track.as_ref().map(|t| t.position), Some(3));
+        assert_eq!(app.cursor(), 1);
+        assert_eq!(app.selected, BTreeSet::from([2]));
+    }
+
+    #[test]
+    fn help_opens_and_closes() {
+        let mut app = album_app();
+        app.handle_key(KeyEvent::from(KeyCode::Char('?')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+        assert!(matches!(app.mode, Mode::Help { offset: 1 }));
+        app.handle_key(KeyEvent::from(KeyCode::Char('q')));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(!app.quit);
     }
 }

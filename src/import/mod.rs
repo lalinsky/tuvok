@@ -334,6 +334,13 @@ fn acoustid_releases(matches: &[Vec<acoustid::Match>]) -> HashMap<String, acoust
     releases
 }
 
+/// The files matched to a release's tracks, and how well the release fits.
+fn automatic_assignment(infos: &[FileInfo], tracks: &[TrackInfo], release_id: &str) -> Assignment {
+    let mut assignment = matching::assign(infos, tracks);
+    assignment.score += matching::existing_release_score(infos, release_id);
+    assignment
+}
+
 /// A release fetched from MusicBrainz and matched against the files.
 struct Scored {
     release: Release,
@@ -367,8 +374,7 @@ impl ImportSource {
     fn score(&self, release: Release) -> Scored {
         let tracks = matching::tracks(&release);
         let multi_disc = matching::is_multi_disc(&tracks);
-        let mut assignment = matching::assign(&self.infos, &tracks);
-        assignment.score += matching::existing_release_score(&self.infos, &release.id);
+        let assignment = automatic_assignment(&self.infos, &tracks, &release.id);
         Scored { release, tracks, multi_disc, assignment }
     }
 
@@ -585,6 +591,15 @@ impl AlbumSource for ImportSource {
         if let Some(Scored { tracks, multi_disc, assignment, .. }) = &mut self.candidates[current].fetched {
             let score = |f: usize, t: usize| matching::pair_score(&infos[f], &tracks[t], *multi_disc);
             assignment.set(file, track, tracks.len(), score);
+        }
+        self.update(current)
+    }
+
+    fn rematch(&mut self) -> AlbumUpdate {
+        let current = self.current;
+        let infos = &self.infos;
+        if let Some(scored) = &mut self.candidates[current].fetched {
+            scored.assignment = automatic_assignment(infos, &scored.tracks, &scored.release.id);
         }
         self.update(current)
     }

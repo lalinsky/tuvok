@@ -27,6 +27,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Mode::ConfirmSave { .. } => draw_confirm_save(frame, app),
         Mode::ConfirmQuit => draw_confirm_quit(frame, app),
         Mode::Warnings => draw_warnings(frame, app),
+        Mode::Help { .. } => draw_help(frame, app),
         Mode::Picker { .. } => draw_picker(frame, app),
         Mode::TrackPicker { .. } => draw_track_picker(frame, app),
         Mode::EditText { .. } => draw_text_editor(frame, app),
@@ -653,22 +654,139 @@ fn status_line(status: &super::Status) -> Line<'static> {
     line
 }
 
-/// The keys that do something where the focus is: the pane's own keys
-/// first, then the ones that work everywhere.
+/// The most used keys where the focus is; `?` shows them all.
 fn help(app: &App) -> String {
     let mut keys: Vec<&str> = match app.focus {
-        Focus::Files => vec!["space select", "A all", "Enter tags"],
-        Focus::Tags => vec!["e edit", "E edit values", "a add", "d remove", "u revert"],
+        Focus::Files => vec!["space select", "Enter tags"],
+        Focus::Tags => vec!["e edit", "a add", "d remove", "u revert"],
     };
     // The release keys are listed with the tracks, though they work anywhere.
     if app.album.is_some() && app.focus == Focus::Files {
-        keys.extend(["m match", "r release", "o open release"]);
+        keys.extend(["m match", "r release"]);
         if app.album.as_ref().is_some_and(|a| !a.warnings.is_empty()) {
             keys.push("w warnings");
         }
     }
-    keys.extend(["Tab switch", "s save", "q quit"]);
+    keys.extend(["Tab switch", "? help", "s save", "q quit"]);
     keys.join(" · ")
+}
+
+/// All keys, by where they work, for the help window. Import-only keys
+/// are left out when editing.
+fn key_help(import: bool) -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
+    let mut tracks = vec![
+        ("space", "select the file, for editing several at once"),
+        ("A", "select all files, or none"),
+        ("Esc", "clear the selection"),
+        ("Enter", "go to the tags"),
+    ];
+    if import {
+        tracks.extend([
+            ("m", "match the file to a track by hand"),
+            ("R", "match all files automatically again"),
+        ]);
+    }
+    let undo = if import { "undo your change, or keep a field import removes" } else { "undo your change" };
+    let mut sections = vec![
+        (if import { "Tracks" } else { "Files" }, tracks),
+        (
+            "Tags",
+            vec![
+                ("e  Enter", "edit the value"),
+                ("E", "edit all values, one per line"),
+                ("a  +", "add a field"),
+                ("d  Del", "remove the field"),
+                ("u", undo),
+            ],
+        ),
+    ];
+    if import {
+        sections.push((
+            "Release",
+            vec![
+                ("r", "choose another release, or paste one"),
+                ("o", "open the release on MusicBrainz"),
+                ("w", "show the import warnings"),
+            ],
+        ));
+    }
+    sections.push((
+        "Everywhere",
+        vec![
+            ("↑ ↓  j k", "move"),
+            ("PgUp PgDn", "move by a page"),
+            ("Home End  g G", "go to the first or last"),
+            ("Tab  ← →  h l", "switch between the panes"),
+            ("s", "review and save"),
+            ("q  Ctrl-C", "quit"),
+            ("?", "this help"),
+        ],
+    ));
+    sections
+}
+
+/// The help window. Sections go side by side when they don't fit below
+/// each other, and scroll when that's not enough either.
+fn draw_help(frame: &mut Frame, app: &mut App) {
+    let sections = key_help(app.source.is_some());
+    let key_width = sections.iter().flat_map(|(_, keys)| keys.iter().map(|(k, _)| k.chars().count())).max().unwrap_or(0);
+    let render = |sections: &[(&str, Vec<(&str, &str)>)]| -> Vec<Line<'static>> {
+        let mut lines: Vec<Line> = Vec::new();
+        for (title, keys) in sections {
+            if !lines.is_empty() {
+                lines.push(Line::default());
+            }
+            lines.push(Line::from(format!(" {title}")).bold());
+            for (key, what) in keys {
+                lines.push(Line::from(vec![format!("   {key:<key_width$}  ").cyan(), what.to_string().into()]));
+            }
+        }
+        lines
+    };
+    let area = frame.area();
+    let room = area.height.saturating_sub(4) as usize;
+    let width = |lines: &[Line]| lines.iter().map(|l| l.width()).max().unwrap_or(0) as u16;
+
+    let one = render(&sections);
+    let half = sections.len().div_ceil(2);
+    let (left, right) = (render(&sections[..half]), render(&sections[half..]));
+    let side_by_side = width(&left) + width(&right) + 7 <= area.width.saturating_sub(4)
+        && left.len().max(right.len()) + 2 <= room;
+    let columns: Vec<Vec<Line>> = if one.len() + 2 <= room || !side_by_side {
+        vec![one]
+    } else {
+        vec![left, right]
+    };
+    let widths: Vec<u16> = columns.iter().map(|c| width(c) + 2).collect();
+    let lines = columns.iter().map(Vec::len).max().unwrap_or(0);
+    let popup = centered(area, (widths.iter().sum::<u16>() + 2).min(area.width), (lines as u16 + 2).min(room as u16 + 2));
+    let visible = popup.height.saturating_sub(2) as usize;
+    let max_offset = lines.saturating_sub(visible);
+    let offset = match &mut app.mode {
+        Mode::Help { offset } => {
+            *offset = (*offset).min(max_offset);
+            *offset
+        }
+        _ => 0,
+    };
+    let bottom = if max_offset == 0 {
+        " any key closes ".to_string()
+    } else if offset < max_offset {
+        " ↓ more · j k scroll · any other key closes ".to_string()
+    } else {
+        " j k scroll · any other key closes ".to_string()
+    };
+    let block = Block::bordered()
+        .title(" Keys ")
+        .title_bottom(bottom)
+        .border_style(Style::new().fg(Color::Cyan));
+    let inner = block.inner(popup);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+    let areas = Layout::horizontal(widths.iter().map(|&w| Constraint::Length(w))).split(inner);
+    for (lines, area) in columns.into_iter().zip(areas.iter()) {
+        frame.render_widget(Paragraph::new(lines).scroll((offset as u16, 0)), *area);
+    }
 }
 
 fn draw_text_editor(frame: &mut Frame, app: &mut App) {
