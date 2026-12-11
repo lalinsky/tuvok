@@ -10,6 +10,7 @@ mod matching;
 mod mbtags;
 mod musicbrainz;
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
@@ -19,7 +20,11 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 
-use crate::edit::{self, AlbumInfo, FileEntry, MatchSignal, MissingTrack, TrackLabel};
+use crate::edit::{
+    self, AlbumInfo, AlbumSource, AlbumUpdate, CandidateRow, FileEntry, FileUpdate, MatchSignal, MissingTrack,
+    TrackLabel,
+};
+use crate::metadata::Metadata;
 use matching::{Assignment, FileInfo, TrackInfo};
 use musicbrainz::Release;
 
@@ -95,47 +100,67 @@ fn signal_name(kind: matching::SignalKind) -> &'static str {
     }
 }
 
-/// One line describing a release, for the header and the candidate list.
-fn release_summary(release: &Release) -> String {
+/// "Artist – Title (disambiguation)".
+fn artist_title(release: &Release) -> String {
     let artist: String = release
         .artist_credit
         .iter()
         .map(|c| format!("{}{}", c.name, c.joinphrase))
         .collect();
-    let mut parts = vec![format!("{artist} – {}", release.title)];
+    with_disambiguation(format!("{artist} – {}", release.title), release.disambiguation.as_deref())
+}
+
+fn with_disambiguation(text: String, disambiguation: Option<&str>) -> String {
+    match disambiguation.filter(|d| !d.is_empty()) {
+        Some(d) => format!("{text} ({d})"),
+        None => text,
+    }
+}
+
+/// Medium formats like Picard shows them: "2×CD + DVD".
+fn media_summary<'a>(formats: impl Iterator<Item = Option<&'a str>>) -> String {
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for format in formats {
+        let format = format.unwrap_or("(unknown)");
+        match counts.iter_mut().find(|(f, _)| *f == format) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((format, 1)),
+        }
+    }
+    let parts: Vec<String> = counts
+        .into_iter()
+        .map(|(f, n)| if n > 1 { format!("{n}×{f}") } else { f.to_string() })
+        .collect();
+    parts.join(" + ")
+}
+
+/// The first label and catalog number, e.g. "XL Recordings XLCD 114".
+fn label_summary(release: &Release) -> String {
+    let Some(info) = release.label_info.first() else {
+        return String::new();
+    };
+    [info.label.as_ref().map(|l| l.name.clone()), info.catalog_number.clone()]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// One line describing a release, for the header and the candidate list.
+fn release_summary(release: &Release) -> String {
+    let mut parts = vec![artist_title(release)];
     for value in [&release.date, &release.country] {
         if let Some(v) = value.as_deref().filter(|v| !v.is_empty()) {
             parts.push(v.to_string());
         }
     }
-    // Like Picard: "2×CD + DVD".
-    let mut formats: Vec<(String, usize)> = Vec::new();
-    for medium in &release.media {
-        let format = medium.format.clone().unwrap_or_else(|| "(unknown)".into());
-        match formats.iter_mut().find(|(f, _)| *f == format) {
-            Some((_, count)) => *count += 1,
-            None => formats.push((format, 1)),
-        }
+    let media = media_summary(release.media.iter().map(|m| m.format.as_deref()));
+    if !media.is_empty() {
+        parts.push(media);
     }
-    if !formats.is_empty() {
-        let text: Vec<String> = formats
-            .into_iter()
-            .map(|(f, n)| if n > 1 { format!("{n}×{f}") } else { f })
-            .collect();
-        parts.push(text.join(" + "));
-    }
-    if let Some(info) = release.label_info.first() {
-        let label = [
-            info.label.as_ref().map(|l| l.name.clone()),
-            info.catalog_number.clone(),
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" ");
-        if !label.is_empty() {
-            parts.push(label);
-        }
+    let label = label_summary(release);
+    if !label.is_empty() {
+        parts.push(label);
     }
     parts.join(" · ")
 }
@@ -195,104 +220,318 @@ pub fn run(paths: &[PathBuf], release: Option<&str>) -> Result<()> {
         })
         .collect();
 
-    let candidates = match &forced_release {
-        Some(id) => vec![id.clone()],
-        None => {
-            let found: Vec<Vec<acoustid::Match>> = matches.iter().map(|m| m.clone().unwrap_or_default()).collect();
-            matching::candidate_releases(&infos, &found)
-        }
-    };
-    if candidates.is_empty() {
+    // Candidates: the given release first, then what AcoustID found.
+    let found: Vec<Vec<acoustid::Match>> = matches.iter().map(|m| m.clone().unwrap_or_default()).collect();
+    let mut ids = matching::candidate_releases(&infos, &found);
+    if let Some(id) = &forced_release {
+        ids.retain(|c| c != id);
+        ids.insert(0, id.clone());
+    }
+    if ids.is_empty() {
         progress("");
         bail!(
             "AcoustID found no releases for these files. \
              Pass a MusicBrainz release with --release <URL or MBID>."
         );
     }
+    let summaries = acoustid_releases(&found);
+    let mut source = ImportSource {
+        client: musicbrainz::Client::new(agent),
+        paths: entries.iter().map(|e| e.path.clone()).collect(),
+        originals: entries.iter().map(|e| e.original.clone()).collect(),
+        infos,
+        candidates: ids
+            .into_iter()
+            .map(|id| Candidate {
+                summary: summaries.get(&id).cloned(),
+                id,
+                fetched: None,
+                error: None,
+            })
+            .collect(),
+        current: 0,
+        warnings,
+    };
 
     // Fetch the best candidates and score each by matching files to tracks.
-    // A candidate that can't be fetched is replaced by the next one.
-    let client = musicbrainz::Client::new(agent);
-    let mut scored: Vec<(Release, Vec<TrackInfo>, Assignment)> = Vec::new();
-    for (n, id) in candidates.iter().take(2 * MAX_CANDIDATES).enumerate() {
-        if scored.len() == MAX_CANDIDATES {
+    // A candidate that can't be fetched is replaced by the next one. Others
+    // are fetched when chosen in the release picker.
+    let limit = if forced_release.is_some() { 1 } else { MAX_CANDIDATES };
+    let mut fetched = 0;
+    for i in 0..source.candidates.len().min(2 * MAX_CANDIDATES) {
+        if fetched == limit {
             break;
         }
-        progress(&format!("Fetching release {}", n + 1));
-        match client.release(id) {
-            Ok(release) => {
-                let tracks = matching::tracks(&release);
-                let mut assignment = matching::assign(&infos, &tracks);
-                assignment.score += matching::existing_release_score(&infos, &release.id);
-                scored.push((release, tracks, assignment));
-            }
+        progress(&format!("Fetching release {}", i + 1));
+        match source.fetch(i) {
+            Ok(()) => fetched += 1,
             Err(err) if forced_release.is_some() => return Err(err),
             Err(err) => {
                 eprintln!("\r\x1b[K{err:#}");
-                warnings.push(format!("{err:#}"));
+                source.warnings.push(format!("{err:#}"));
             }
         }
     }
     progress("");
-    scored.sort_by(|a, b| b.2.score.total_cmp(&a.2.score));
-    for (release, tracks, assignment) in &scored {
-        let barcode = release.barcode.as_deref().filter(|b| !b.is_empty()).unwrap_or("no barcode");
+    let mut scored: Vec<(usize, &Scored)> = source
+        .candidates
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| c.fetched.as_ref().map(|s| (i, s)))
+        .collect();
+    scored.sort_by(|a, b| b.1.assignment.score.total_cmp(&a.1.assignment.score));
+    for (_, s) in &scored {
+        let barcode = s.release.barcode.as_deref().filter(|b| !b.is_empty()).unwrap_or("no barcode");
         eprintln!(
             "{:7.1}  {} · {barcode}  ({}/{} tracks)",
-            assignment.score,
-            release_summary(release),
-            tracks.len() - assignment.missing.len(),
-            tracks.len()
+            s.assignment.score,
+            release_summary(&s.release),
+            s.tracks.len() - s.assignment.missing.len(),
+            s.tracks.len()
         );
     }
-    let Some((release, tracks, assignment)) = scored.into_iter().next() else {
+    let Some(&(best, _)) = scored.first() else {
         bail!("could not fetch any candidate release from MusicBrainz");
     };
 
-    // Apply the release's tags to the matched files.
-    let multi_disc = release.media.len() > 1;
-    for ((entry, matched), info) in entries.iter_mut().zip(&assignment.files).zip(&infos) {
-        let Some((t, score)) = *matched else { continue };
-        let track = &tracks[t];
-        let signals = matching::pair_signals(info, track, multi_disc)
-            .into_iter()
-            .map(|s| MatchSignal {
-                name: signal_name(s.kind).to_string(),
-                track: s.track,
-                file: s.file,
-                score: s.score,
-            })
-            .collect();
-        let medium = &release.media[track.medium];
-        let tags = mbtags::track_metadata(&release, medium, &medium.tracks[track.track]);
-        mbtags::apply(&mut entry.metadata, &tags);
-        entry.track = Some(TrackLabel {
-            disc: track.disc,
-            position: track.position,
-            title: track.title.clone(),
-            quality: matching::quality(score),
-            signals,
-        });
+    let update = source.select(best)?;
+    for entry in &mut entries {
+        if let Some(file) = update.files.iter().find(|f| f.path == entry.path) {
+            entry.base = file.base.clone();
+            entry.metadata = file.base.clone();
+            entry.track = file.track.clone();
+        }
     }
-    entries.sort_by_key(|e| match &e.track {
-        Some(t) => (0, t.disc, t.position),
-        None => (1, 0, 0),
-    });
+    edit::sort_by_track(&mut entries);
+    edit::run_album(entries, Some(update.album), Some(Box::new(source)), errors.len())
+}
 
-    let album = AlbumInfo {
-        title: release_summary(&release),
-        url: format!("https://musicbrainz.org/release/{}", release.id),
-        missing: assignment
-            .missing
-            .iter()
-            .map(|&t| MissingTrack {
-                disc: tracks[t].disc,
-                position: tracks[t].position,
-                title: tracks[t].title.clone(),
-            })
-            .collect(),
-        multi_disc,
-        warnings,
-    };
-    edit::run_album(entries, Some(album), errors.len())
+/// AcoustID's description of each release it found, by ID.
+fn acoustid_releases(matches: &[Vec<acoustid::Match>]) -> HashMap<String, acoustid::Release> {
+    let mut releases = HashMap::new();
+    for m in matches.iter().flatten() {
+        for recording in &m.recordings {
+            for release in &recording.releases {
+                releases.entry(release.id.clone()).or_insert_with(|| release.clone());
+            }
+        }
+    }
+    releases
+}
+
+/// A release fetched from MusicBrainz and matched against the files.
+struct Scored {
+    release: Release,
+    tracks: Vec<TrackInfo>,
+    assignment: Assignment,
+}
+
+struct Candidate {
+    id: String,
+    /// What AcoustID says about the release, shown until it's fetched.
+    summary: Option<acoustid::Release>,
+    fetched: Option<Scored>,
+    /// Why fetching failed.
+    error: Option<String>,
+}
+
+/// The candidate releases for the album, for the release picker.
+struct ImportSource {
+    client: musicbrainz::Client,
+    paths: Vec<PathBuf>,
+    /// The files' tags as loaded.
+    originals: Vec<Metadata>,
+    infos: Vec<FileInfo>,
+    candidates: Vec<Candidate>,
+    current: usize,
+    warnings: Vec<String>,
+}
+
+impl ImportSource {
+    fn score(&self, release: Release) -> Scored {
+        let tracks = matching::tracks(&release);
+        let mut assignment = matching::assign(&self.infos, &tracks);
+        assignment.score += matching::existing_release_score(&self.infos, &release.id);
+        Scored { release, tracks, assignment }
+    }
+
+    /// Fetches and scores a candidate, unless that's done already.
+    fn fetch(&mut self, index: usize) -> Result<()> {
+        if self.candidates[index].fetched.is_some() {
+            return Ok(());
+        }
+        match self.client.release(&self.candidates[index].id) {
+            Ok(release) => {
+                let scored = self.score(release);
+                let candidate = &mut self.candidates[index];
+                candidate.fetched = Some(scored);
+                candidate.error = None;
+                Ok(())
+            }
+            Err(err) => {
+                self.candidates[index].error = Some(format!("{err:#}"));
+                Err(err)
+            }
+        }
+    }
+
+    /// Adds a fetched release, or fills in a candidate that wasn't fetched.
+    fn insert(&mut self, release: Release) -> usize {
+        if let Some(i) = self.candidates.iter().position(|c| c.id == release.id) {
+            if self.candidates[i].fetched.is_none() {
+                self.candidates[i].fetched = Some(self.score(release));
+                self.candidates[i].error = None;
+            }
+            return i;
+        }
+        let scored = self.score(release);
+        self.candidates.push(Candidate {
+            id: scored.release.id.clone(),
+            summary: None,
+            fetched: Some(scored),
+            error: None,
+        });
+        self.candidates.len() - 1
+    }
+
+    /// The tags and track of each file, and the album, for a fetched candidate.
+    fn update(&self, index: usize) -> AlbumUpdate {
+        let Scored { release, tracks, assignment } =
+            self.candidates[index].fetched.as_ref().expect("candidate is fetched");
+        let multi_disc = release.media.len() > 1;
+        let mut files = Vec::new();
+        for (i, matched) in assignment.files.iter().enumerate() {
+            let mut base = self.originals[i].clone();
+            let mut track_label = None;
+            if let Some((t, score)) = *matched {
+                let track = &tracks[t];
+                let medium = &release.media[track.medium];
+                let tags = mbtags::track_metadata(release, medium, &medium.tracks[track.track]);
+                mbtags::apply(&mut base, &tags);
+                let signals = matching::pair_signals(&self.infos[i], track, multi_disc)
+                    .into_iter()
+                    .map(|s| MatchSignal {
+                        name: signal_name(s.kind).to_string(),
+                        track: s.track,
+                        file: s.file,
+                        score: s.score,
+                    })
+                    .collect();
+                track_label = Some(TrackLabel {
+                    disc: track.disc,
+                    position: track.position,
+                    title: track.title.clone(),
+                    quality: matching::quality(score),
+                    signals,
+                });
+            }
+            files.push(FileUpdate {
+                path: self.paths[i].clone(),
+                base,
+                track: track_label,
+            });
+        }
+        let album = AlbumInfo {
+            title: release_summary(release),
+            url: format!("https://musicbrainz.org/release/{}", release.id),
+            missing: assignment
+                .missing
+                .iter()
+                .map(|&t| MissingTrack {
+                    disc: tracks[t].disc,
+                    position: tracks[t].position,
+                    title: tracks[t].title.clone(),
+                })
+                .collect(),
+            multi_disc,
+            warnings: self.warnings.clone(),
+        };
+        AlbumUpdate { album, files }
+    }
+
+    fn row(&self, index: usize) -> CandidateRow {
+        let candidate = &self.candidates[index];
+        let mut row = CandidateRow {
+            index,
+            error: candidate.error.clone(),
+            ..Default::default()
+        };
+        if let Some(Scored { release, tracks, assignment }) = &candidate.fetched {
+            let diffs: Vec<f64> = assignment
+                .files
+                .iter()
+                .zip(&self.infos)
+                .filter_map(|(m, info)| Some((tracks[m.as_ref()?.0].length? - info.duration?).abs()))
+                .collect();
+            row.score = Some(assignment.score);
+            row.date = release.date.clone().unwrap_or_default();
+            row.country = release.country.clone().unwrap_or_default();
+            row.format = media_summary(release.media.iter().map(|m| m.format.as_deref()));
+            row.label = label_summary(release);
+            row.barcode = release.barcode.clone().unwrap_or_default();
+            row.tracks = format!("{}/{}", tracks.len() - assignment.missing.len(), tracks.len());
+            row.length_diff = (!diffs.is_empty()).then(|| diffs.iter().sum::<f64>() / diffs.len() as f64);
+            row.title = artist_title(release);
+        } else if let Some(summary) = &candidate.summary {
+            let artist: String = summary
+                .artists
+                .iter()
+                .map(|a| format!("{}{}", a.name, a.joinphrase.as_deref().unwrap_or("")))
+                .collect();
+            row.date = summary.date.as_ref().map(|d| d.to_iso()).unwrap_or_default();
+            row.country = summary.country.clone().unwrap_or_default();
+            row.format = media_summary(summary.mediums.iter().map(|m| m.format.as_deref()));
+            row.tracks = summary.track_count.map(|n| n.to_string()).unwrap_or_default();
+            row.title = format!("{artist} – {}", summary.title.as_deref().unwrap_or("?"));
+        } else {
+            row.title = candidate.id.clone();
+        }
+        row
+    }
+}
+
+impl AlbumSource for ImportSource {
+    /// Fetched releases by score, then the rest in AcoustID's order.
+    fn candidates(&self) -> Vec<CandidateRow> {
+        let mut rows: Vec<CandidateRow> = (0..self.candidates.len()).map(|i| self.row(i)).collect();
+        rows.sort_by(|a, b| match (a.score, b.score) {
+            (Some(x), Some(y)) => y.total_cmp(&x),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        });
+        rows
+    }
+
+    fn current(&self) -> usize {
+        self.current
+    }
+
+    fn select(&mut self, index: usize) -> Result<AlbumUpdate> {
+        self.fetch(index)?;
+        self.current = index;
+        Ok(self.update(index))
+    }
+
+    fn add(&mut self, text: &str) -> Result<Option<usize>> {
+        match musicbrainz::parse_target(text)? {
+            musicbrainz::Target::Release(id) => {
+                if let Some(i) = self.candidates.iter().position(|c| c.id == id) {
+                    return Ok(Some(i));
+                }
+                let release = self.client.release(&id)?;
+                Ok(Some(self.insert(release)))
+            }
+            musicbrainz::Target::ReleaseGroup(id) => {
+                let releases = self.client.release_group_releases(&id)?;
+                if releases.is_empty() {
+                    bail!("the release group has no releases");
+                }
+                for release in releases {
+                    self.insert(release);
+                }
+                Ok(None)
+            }
+        }
+    }
 }

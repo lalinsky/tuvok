@@ -26,6 +26,10 @@ pub struct FileEntry {
     pub original: Metadata,
     /// Tags with the user's changes.
     pub metadata: Metadata,
+    /// Tags before the user's changes: `original` in edit mode, the file's
+    /// tags with the release's applied in import mode. The user's changes
+    /// are the differences from this, and are kept when it changes.
+    pub base: Metadata,
     /// The release track this file was matched to, in import mode.
     pub track: Option<TrackLabel>,
 }
@@ -52,6 +56,70 @@ pub struct MatchSignal {
     pub file: String,
     /// Positive supports the match, negative contradicts it, 0 is unknown.
     pub score: f64,
+}
+
+/// A candidate release, as shown in the release picker.
+#[derive(Debug, Clone, Default)]
+pub struct CandidateRow {
+    /// Index to pass to `AlbumSource::select`.
+    pub index: usize,
+    /// Match score; `None` if the release hasn't been fetched yet.
+    pub score: Option<f64>,
+    pub date: String,
+    pub country: String,
+    pub format: String,
+    pub label: String,
+    pub barcode: String,
+    /// Matched and total tracks, e.g. "12/13", or just the total.
+    pub tracks: String,
+    /// Average length difference of the matched tracks, in seconds.
+    pub length_diff: Option<f64>,
+    /// Artist, title and disambiguation.
+    pub title: String,
+    /// Why the release couldn't be fetched, if it couldn't.
+    pub error: Option<String>,
+}
+
+impl CandidateRow {
+    fn matches(&self, filter: &str) -> bool {
+        let filter = filter.to_lowercase();
+        [&self.date, &self.country, &self.format, &self.label, &self.barcode, &self.title]
+            .iter()
+            .any(|field| field.to_lowercase().contains(&filter))
+    }
+}
+
+/// The new state of the album after choosing another release.
+pub struct AlbumUpdate {
+    pub album: AlbumInfo,
+    pub files: Vec<FileUpdate>,
+}
+
+pub struct FileUpdate {
+    pub path: PathBuf,
+    /// The file's tags with the release's tags applied.
+    pub base: Metadata,
+    pub track: Option<TrackLabel>,
+}
+
+/// Where import mode gets releases from. Calls may block on the network.
+pub trait AlbumSource {
+    /// The candidates, best first.
+    fn candidates(&self) -> Vec<CandidateRow>;
+    /// The index of the release in use.
+    fn current(&self) -> usize;
+    /// Switches to a candidate, fetching it if needed.
+    fn select(&mut self, index: usize) -> Result<AlbumUpdate>;
+    /// Adds the release or release group a MusicBrainz URL or MBID points
+    /// to. Returns the candidate to switch to for a single release, `None`
+    /// when several releases were added.
+    fn add(&mut self, text: &str) -> Result<Option<usize>>;
+}
+
+/// Work to do after the next redraw, so the screen shows that it's happening.
+enum Pending {
+    Select(usize),
+    Add(String),
 }
 
 /// A release track with no file.
@@ -120,6 +188,15 @@ pub enum Mode {
     ConfirmQuit,
     /// Showing the import warnings.
     Warnings,
+    /// Choosing another release. `choice` indexes the rows that pass the
+    /// filter; `paste` is the URL being entered.
+    Picker {
+        rows: Vec<CandidateRow>,
+        choice: usize,
+        filter: Input,
+        filtering: bool,
+        paste: Option<Input>,
+    },
 }
 
 pub struct App {
@@ -135,6 +212,9 @@ pub struct App {
     /// include missing tracks and so differ from file indexes.
     pub list_offset: usize,
     pub tag_state: TableState,
+    /// Releases to choose from, in import mode.
+    source: Option<Box<dyn AlbumSource>>,
+    pending: Option<Pending>,
     quit: bool,
 }
 
@@ -157,6 +237,7 @@ pub fn load_files(paths: &[PathBuf]) -> (Vec<FileEntry>, Vec<String>) {
                     display,
                     format,
                     original: metadata.clone(),
+                    base: metadata.clone(),
                     metadata,
                     track: None,
                 });
@@ -184,12 +265,19 @@ fn common_dir(paths: &[PathBuf]) -> PathBuf {
 }
 
 pub fn run(files: Vec<FileEntry>, skipped: usize) -> Result<()> {
-    run_album(files, None, skipped)
+    run_album(files, None, None, skipped)
 }
 
-/// Runs the editor, with the release shown in the header in import mode.
-pub fn run_album(files: Vec<FileEntry>, album: Option<AlbumInfo>, skipped: usize) -> Result<()> {
+/// Runs the editor. In import mode, `album` is shown in the header and
+/// `source` provides other releases to switch to.
+pub fn run_album(
+    files: Vec<FileEntry>,
+    album: Option<AlbumInfo>,
+    source: Option<Box<dyn AlbumSource>>,
+    skipped: usize,
+) -> Result<()> {
     let mut app = App::new(files);
+    app.source = source;
     if skipped > 0 {
         app.status = Some(format!("Skipped {skipped} file(s) that could not be loaded"));
     }
@@ -216,6 +304,8 @@ impl App {
             file_state: ListState::default().with_selected(Some(0)),
             list_offset: 0,
             tag_state: TableState::default().with_selected(Some(0)),
+            source: None,
+            pending: None,
             quit: false,
         }
     }
@@ -223,6 +313,10 @@ impl App {
     fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         while !self.quit {
             terminal.draw(|frame| ui::draw(frame, self))?;
+            if let Some(pending) = self.pending.take() {
+                self.run_pending(pending);
+                continue;
+            }
             if let Event::Key(key) = event::read()?
                 && key.kind == KeyEventKind::Press
             {
@@ -230,6 +324,81 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    fn run_pending(&mut self, pending: Pending) {
+        let Some(source) = self.source.as_mut() else { return };
+        let index = match pending {
+            Pending::Select(index) => Ok(Some(index)),
+            Pending::Add(text) => source.add(&text),
+        };
+        match index {
+            // Pasted the release already in use.
+            Ok(Some(index)) if index == source.current() => self.status = None,
+            Ok(Some(index)) => match source.select(index) {
+                Ok(update) => {
+                    self.status = Some(format!("Switched to {}", update.album.title));
+                    self.apply_update(update);
+                }
+                // Back to the picker, which now shows the failure.
+                Err(err) => {
+                    self.status = Some(format!("{err:#}"));
+                    self.open_picker();
+                }
+            },
+            Ok(None) => {
+                // Several releases were added: show them.
+                self.status = None;
+                self.open_picker();
+            }
+            Err(err) => {
+                self.status = Some(format!("{err:#}"));
+                self.open_picker();
+            }
+        }
+    }
+
+    fn open_picker(&mut self) {
+        let Some(source) = &self.source else { return };
+        let rows = source.candidates();
+        let current = source.current();
+        let choice = rows.iter().position(|r| r.index == current).unwrap_or(0);
+        self.mode = Mode::Picker {
+            rows,
+            choice,
+            filter: Input::default(),
+            filtering: false,
+            paste: None,
+        };
+    }
+
+    /// Switches to another release. The user's changes (differences from
+    /// the old base) are applied over the new base.
+    pub fn apply_update(&mut self, update: AlbumUpdate) {
+        for entry in &mut self.files {
+            let Some(file) = update.files.iter().find(|f| f.path == entry.path) else {
+                continue;
+            };
+            let names: BTreeSet<String> = entry.base.names().chain(entry.metadata.names()).map(String::from).collect();
+            let mut metadata = file.base.clone();
+            for name in names {
+                if entry.base.get(&name) != entry.metadata.get(&name) {
+                    match entry.metadata.get(&name) {
+                        Some(values) => metadata.set(&name, values.to_vec()),
+                        None => metadata.remove(&name),
+                    }
+                }
+            }
+            entry.base = file.base.clone();
+            entry.metadata = metadata;
+            entry.track = file.track.clone();
+        }
+        sort_by_track(&mut self.files);
+        self.album = Some(update.album);
+        self.selected.clear();
+        self.file_state.select(Some(0));
+        self.list_offset = 0;
+        self.clamp_tag_cursor();
     }
 
     pub fn cursor(&self) -> usize {
@@ -585,7 +754,83 @@ impl App {
                 _ => Mode::ConfirmQuit,
             },
             Mode::Warnings => Mode::Normal,
+            Mode::Picker {
+                rows,
+                choice,
+                filter,
+                filtering,
+                paste,
+            } => self.handle_picker_key(key, rows, choice, filter, filtering, paste),
         };
+    }
+
+    /// Keys in the release picker. Returns the next mode.
+    fn handle_picker_key(
+        &mut self,
+        key: KeyEvent,
+        rows: Vec<CandidateRow>,
+        choice: usize,
+        mut filter: Input,
+        filtering: bool,
+        paste: Option<Input>,
+    ) -> Mode {
+        // Entering a URL.
+        if let Some(mut input) = paste {
+            return match input.handle_key(key) {
+                InputResult::Submit => {
+                    let text = input.text().trim().to_string();
+                    if text.is_empty() {
+                        return Mode::Picker { rows, choice, filter, filtering, paste: None };
+                    }
+                    self.status = Some(format!("Fetching {text}…"));
+                    self.pending = Some(Pending::Add(text));
+                    Mode::Normal
+                }
+                InputResult::Cancel => Mode::Picker { rows, choice, filter, filtering, paste: None },
+                InputResult::Continue => Mode::Picker { rows, choice, filter, filtering, paste: Some(input) },
+            };
+        }
+        let visible = rows.iter().filter(|r| r.matches(filter.text())).count();
+        // Typing a filter: arrows and Enter leave it, Esc clears it.
+        if filtering {
+            let last = visible.saturating_sub(1);
+            return match key.code {
+                KeyCode::Up => Mode::Picker { rows, choice: choice.saturating_sub(1), filter, filtering: false, paste: None },
+                KeyCode::Down => Mode::Picker { rows, choice: (choice + 1).min(last), filter, filtering: false, paste: None },
+                _ => match filter.handle_key(key) {
+                    InputResult::Submit => Mode::Picker { rows, choice, filter, filtering: false, paste: None },
+                    InputResult::Cancel => Mode::Picker { rows, choice: 0, filter: Input::default(), filtering: false, paste: None },
+                    InputResult::Continue => Mode::Picker { rows, choice: 0, filter, filtering: true, paste: None },
+                },
+            };
+        }
+        let last = visible.saturating_sub(1);
+        let choice = match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => return Mode::Normal,
+            KeyCode::Up | KeyCode::Char('k') => choice.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => (choice + 1).min(last),
+            KeyCode::PageUp => choice.saturating_sub(10),
+            KeyCode::PageDown => (choice + 10).min(last),
+            KeyCode::Home => 0,
+            KeyCode::End => last,
+            KeyCode::Char('/') => return Mode::Picker { rows, choice, filter, filtering: true, paste: None },
+            KeyCode::Char('p') => {
+                return Mode::Picker { rows, choice, filter, filtering: false, paste: Some(Input::default()) };
+            }
+            KeyCode::Enter => {
+                let Some(row) = rows.iter().filter(|r| r.matches(filter.text())).nth(choice) else {
+                    return Mode::Picker { rows, choice, filter, filtering: false, paste: None };
+                };
+                if self.source.as_ref().is_some_and(|s| s.current() == row.index) {
+                    return Mode::Normal;
+                }
+                self.status = Some(format!("Switching to {}…", row.title));
+                self.pending = Some(Pending::Select(row.index));
+                return Mode::Normal;
+            }
+            _ => choice,
+        };
+        Mode::Picker { rows, choice, filter, filtering: false, paste: None }
     }
 
     fn handle_normal_key(&mut self, key: KeyEvent) {
@@ -596,6 +841,7 @@ impl App {
             KeyCode::Char('w') if self.album.as_ref().is_some_and(|a| !a.warnings.is_empty()) => {
                 self.mode = Mode::Warnings;
             }
+            KeyCode::Char('r') if self.source.is_some() => self.open_picker(),
             KeyCode::Char('o') if self.album.is_some() => {
                 let url = self.album.as_ref().map(|a| a.url.clone()).unwrap_or_default();
                 self.status = Some(match open_in_browser(&url) {
@@ -704,7 +950,14 @@ impl App {
     }
 }
 
-/// Fields edited in the multi-line editor by default.
+/// Import mode sorts files by track, unmatched last.
+pub fn sort_by_track(files: &mut [FileEntry]) {
+    files.sort_by_key(|f| match &f.track {
+        Some(t) => (0, t.disc, t.position),
+        None => (1, 0, 0),
+    });
+}
+
 /// Opens a URL with the desktop's default handler, without waiting for it.
 fn open_in_browser(url: &str) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
@@ -718,6 +971,7 @@ fn open_in_browser(url: &str) -> std::io::Result<()> {
         .map(|_| ())
 }
 
+/// Fields edited in the multi-line editor by default.
 fn is_multiline_field(name: &str) -> bool {
     name == "lyrics" || name.starts_with("lyrics:")
 }
@@ -743,6 +997,7 @@ mod tests {
             display: name.to_string(),
             format: Format::Flac,
             original: metadata.clone(),
+            base: metadata.clone(),
             metadata,
             track: None,
         }
@@ -906,5 +1161,51 @@ mod tests {
     fn common_dir_of_paths() {
         let paths = [PathBuf::from("/a/b/c/1.flac"), PathBuf::from("/a/b/d/2.flac")];
         assert_eq!(common_dir(&paths), PathBuf::from("/a/b"));
+    }
+
+    #[test]
+    fn switching_releases_keeps_user_changes() {
+        let mut app = App::new(vec![entry("1.flac", &[("title", &["One"]), ("album", &["Old"]), ("genre", &["Rock"])])]);
+        let file = &mut app.files[0];
+        file.metadata.set("genre", vec!["Jazz".into()]);
+        file.metadata.remove("title");
+        file.metadata.set("mood", vec!["calm".into()]);
+        let mut base = Metadata::new();
+        base.set("title", vec!["Uno".into()]);
+        base.set("album", vec!["New".into()]);
+        base.set("genre", vec!["Rock".into()]);
+        app.apply_update(AlbumUpdate {
+            album: AlbumInfo::default(),
+            files: vec![FileUpdate {
+                path: PathBuf::from("1.flac"),
+                base: base.clone(),
+                track: None,
+            }],
+        });
+        let file = &app.files[0];
+        assert_eq!(file.base.get("album"), base.get("album"));
+        assert_eq!(file.metadata.get("album"), Some(&["New".to_string()][..]));
+        assert_eq!(file.metadata.get("genre"), Some(&["Jazz".to_string()][..]));
+        assert_eq!(file.metadata.get("mood"), Some(&["calm".to_string()][..]));
+        assert_eq!(file.metadata.get("title"), None);
+    }
+
+    /// `u` brings back the file's own value, which is then a choice the
+    /// user made: it stays when switching to another release.
+    #[test]
+    fn reverted_fields_survive_switching() {
+        let mut app = App::new(vec![entry("1.flac", &[("album", &["Mine"])])]);
+        let file = &mut app.files[0];
+        file.base.set("album", vec!["Release A".into()]);
+        file.metadata.set("album", vec!["Release A".into()]);
+        app.focus = Focus::Tags;
+        app.revert_field("album");
+        let mut base = Metadata::new();
+        base.set("album", vec!["Release B".into()]);
+        app.apply_update(AlbumUpdate {
+            album: AlbumInfo::default(),
+            files: vec![FileUpdate { path: PathBuf::from("1.flac"), base, track: None }],
+        });
+        assert_eq!(app.files[0].metadata.get("album"), Some(&["Mine".to_string()][..]));
     }
 }

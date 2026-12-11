@@ -4,15 +4,15 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Row, Table, Wrap};
+use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap};
 
 use super::input::Input;
-use super::{App, DiffLine, Focus, MissingTrack, Mode, RowValue, TagRow, TrackLabel};
+use super::{App, CandidateRow, DiffLine, Focus, MissingTrack, Mode, RowValue, TagRow, TrackLabel};
 use crate::{metadata, tags};
 
 const HELP: &str = "space select · A all · e edit · E edit multi-line · a add · d remove · u revert · s save · q quit";
 const IMPORT_HELP: &str =
-    "space select · A all · e edit · a add · d remove · u revert · o open release · s save · q quit";
+    "space select · A all · e edit · a add · d remove · u revert · r release · o open release · s save · q quit";
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let [header, body, footer] =
@@ -29,6 +29,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Mode::ConfirmSave { scroll } => draw_confirm_save(frame, app, scroll),
         Mode::ConfirmQuit => draw_confirm_quit(frame, app),
         Mode::Warnings => draw_warnings(frame, app),
+        Mode::Picker { .. } => draw_picker(frame, app),
         Mode::EditText { .. } => draw_text_editor(frame, app),
         _ => {}
     }
@@ -607,6 +608,101 @@ fn draw_confirm_save(frame: &mut Frame, app: &App, scroll: u16) {
         .scroll((scroll, 0));
     frame.render_widget(Clear, popup);
     frame.render_widget(paragraph, popup);
+}
+
+/// The release picker: candidates with the facts that tell editions apart.
+fn draw_picker(frame: &mut Frame, app: &App) {
+    let Mode::Picker {
+        rows,
+        choice,
+        filter,
+        filtering,
+        paste,
+    } = &app.mode
+    else {
+        return;
+    };
+    let area = frame.area();
+    let popup = centered(area, area.width.saturating_sub(4), area.height.saturating_sub(4));
+    frame.render_widget(Clear, popup);
+
+    let current = app.source.as_ref().map(|s| s.current());
+    let visible: Vec<&CandidateRow> = rows.iter().filter(|r| r.matches(filter.text())).collect();
+    let header = Row::new(["", "score", "date", "country", "format", "label", "barcode", "tracks", "length", "release"])
+        .style(Style::new().dark_gray().bold());
+    let table_rows = visible.iter().map(|r| {
+        let mark = if Some(r.index) == current { "●" } else { "" };
+        let score = match (r.score, &r.error) {
+            (Some(s), _) => format!("{s:.1}"),
+            (None, Some(_)) => "error".into(),
+            (None, None) => "–".into(),
+        };
+        let length = r.length_diff.map(|d| format!("±{d:.1}s")).unwrap_or_default();
+        let row = Row::new(vec![
+            mark.to_string(),
+            score,
+            r.date.clone(),
+            r.country.clone(),
+            r.format.clone(),
+            r.label.clone(),
+            r.barcode.clone(),
+            r.tracks.clone(),
+            length,
+            r.title.clone(),
+        ]);
+        // Releases not fetched yet are dimmed; they're fetched when chosen.
+        if r.score.is_some() { row } else { row.style(Style::new().dark_gray()) }
+    });
+    let widths = [
+        Constraint::Length(1),
+        Constraint::Length(6),
+        Constraint::Length(10),
+        Constraint::Length(7),
+        Constraint::Length(12),
+        Constraint::Length(28),
+        Constraint::Length(13),
+        Constraint::Length(6),
+        Constraint::Length(7),
+        Constraint::Fill(1),
+    ];
+
+    let (bottom, input) = match paste {
+        Some(input) => (" Release or release group URL: ".to_string(), Some(input)),
+        None if *filtering => (" Filter: ".to_string(), Some(filter)),
+        None if !filter.text().is_empty() => (
+            format!(" Filter: {} · Enter choose · / filter · p paste URL · Esc close ", filter.text()),
+            None,
+        ),
+        None => (" Enter choose · / filter · p paste URL · Esc close ".to_string(), None),
+    };
+    // Why the release under the cursor couldn't be fetched.
+    let bottom = match visible.get(*choice).and_then(|r| r.error.as_deref()) {
+        Some(error) if input.is_none() => format!(" {error} "),
+        _ => bottom,
+    };
+    let mut block = Block::bordered()
+        .title(format!(" Releases · {} ", visible.len()))
+        .border_style(Style::new().fg(Color::Cyan));
+    if input.is_none() {
+        block = block.title_bottom(bottom.clone());
+    }
+    let inner = block.inner(popup);
+    let table = Table::new(table_rows, widths)
+        .header(header)
+        .block(block)
+        .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+    let mut state = TableState::default().with_selected(Some(*choice));
+    frame.render_stateful_widget(table, popup, &mut state);
+
+    // The URL or filter being typed, on the bottom border.
+    if let Some(input) = input {
+        let y = popup.bottom().saturating_sub(1);
+        let width = inner.width.saturating_sub(bottom.chars().count() as u16 + 1);
+        let (text, cursor) = visible_input(input, width);
+        let line = Line::from(vec![bottom.clone().cyan(), text.into()]);
+        frame.render_widget(line, Rect::new(inner.x, y, inner.width, 1));
+        frame.set_cursor_position(Position::new(inner.x + bottom.chars().count() as u16 + cursor, y));
+    }
 }
 
 fn draw_warnings(frame: &mut Frame, app: &App) {

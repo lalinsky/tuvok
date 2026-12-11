@@ -459,7 +459,12 @@ mod tests {
         use acoustid::{Match, Recording, Release};
         let release = |id: &str, tracks| Release {
             id: id.into(),
+            title: None,
+            artists: vec![],
+            country: None,
+            date: None,
             track_count: Some(tracks),
+            mediums: vec![],
         };
         // File 1 is on the album and a 4-track single, file 2 only on the album.
         let matches = vec![

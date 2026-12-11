@@ -77,19 +77,73 @@ impl Client {
     pub fn release(&self, id: &str) -> Result<Release> {
         self.get(&format!("{BASE_URL}/release/{id}?inc={RELEASE_INCLUDES}&fmt=json"))
     }
+
+    /// All releases of a release group, with their tracklists. MusicBrainz
+    /// pages these by a limit on the total number of tracks.
+    pub fn release_group_releases(&self, id: &str) -> Result<Vec<Release>> {
+        let mut releases: Vec<Release> = Vec::new();
+        for _ in 0..MAX_GROUP_PAGES {
+            let page: BrowseReleases = self.get(&format!(
+                "{BASE_URL}/release?release-group={id}&inc={RELEASE_INCLUDES}&limit=100&offset={}&fmt=json",
+                releases.len()
+            ))?;
+            let done = page.releases.is_empty() || releases.len() + page.releases.len() >= page.release_count;
+            releases.extend(page.releases);
+            if done {
+                break;
+            }
+        }
+        Ok(releases)
+    }
+}
+
+/// At most this many pages of a release group are fetched. Pages hold up to
+/// 100 releases, but fewer for releases with many tracks; at 1 request per
+/// second this keeps the wait bounded.
+const MAX_GROUP_PAGES: usize = 10;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct BrowseReleases {
+    #[serde(default)]
+    release_count: usize,
+    #[serde(default)]
+    releases: Vec<Release>,
+}
+
+/// What a MusicBrainz URL or MBID points to.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Target {
+    Release(String),
+    ReleaseGroup(String),
+}
+
+/// Parses a MusicBrainz release or release group URL, or a bare MBID (taken
+/// as a release).
+pub fn parse_target(text: &str) -> Result<Target> {
+    let text = text.trim().trim_end_matches('/');
+    let id_after = |marker: &str| {
+        text.rsplit_once(marker)
+            .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or("").to_lowercase())
+    };
+    let target = if let Some(id) = id_after("/release-group/") {
+        Target::ReleaseGroup(id)
+    } else if let Some(id) = id_after("/release/") {
+        Target::Release(id)
+    } else {
+        Target::Release(text.to_lowercase())
+    };
+    match &target {
+        Target::Release(id) | Target::ReleaseGroup(id) if is_mbid(id) => Ok(target),
+        _ => bail!("not a MusicBrainz release or release group: {text}"),
+    }
 }
 
 /// Extracts a release MBID from an MBID or a MusicBrainz release URL.
 pub fn parse_release_id(text: &str) -> Result<String> {
-    let text = text.trim().trim_end_matches('/');
-    let id = match text.rsplit_once("/release/") {
-        Some((_, rest)) => rest.split(['/', '?', '#']).next().unwrap_or(""),
-        None => text,
-    };
-    if is_mbid(id) {
-        Ok(id.to_lowercase())
-    } else {
-        bail!("not a MusicBrainz release ID or URL: {text}")
+    match parse_target(text)? {
+        Target::Release(id) => Ok(id),
+        Target::ReleaseGroup(_) => bail!("not a MusicBrainz release: {text}"),
     }
 }
 
@@ -103,6 +157,8 @@ pub fn is_mbid(text: &str) -> bool {
 pub struct Release {
     pub id: String,
     pub title: String,
+    #[serde(default)]
+    pub disambiguation: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
@@ -222,6 +278,11 @@ mod tests {
         assert_eq!(parse_release_id(&format!("https://musicbrainz.org/release/{id}/discids")).unwrap(), id);
         assert!(parse_release_id("https://musicbrainz.org/release-group/abc").is_err());
         assert!(parse_release_id("nope").is_err());
+        assert_eq!(
+            parse_target(&format!("https://musicbrainz.org/release-group/{id}")).unwrap(),
+            Target::ReleaseGroup(id.into())
+        );
+        assert!(parse_release_id(&format!("https://musicbrainz.org/release-group/{id}")).is_err());
     }
 
     #[test]

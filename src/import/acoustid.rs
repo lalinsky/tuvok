@@ -42,11 +42,55 @@ pub struct Recording {
     pub releases: Vec<Release>,
 }
 
+/// A release as AcoustID describes it: enough to list it before fetching
+/// it from MusicBrainz.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Release {
     pub id: String,
     #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub artists: Vec<Artist>,
+    #[serde(default)]
+    pub country: Option<String>,
+    #[serde(default)]
+    pub date: Option<Date>,
+    #[serde(default)]
     pub track_count: Option<u32>,
+    #[serde(default)]
+    pub mediums: Vec<Medium>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Artist {
+    pub name: String,
+    #[serde(default)]
+    pub joinphrase: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Date {
+    pub year: Option<u32>,
+    pub month: Option<u32>,
+    pub day: Option<u32>,
+}
+
+impl Date {
+    /// "1994-07-04", "1994-07" or "1994".
+    pub fn to_iso(&self) -> String {
+        match (self.year, self.month, self.day) {
+            (Some(y), Some(m), Some(d)) => format!("{y:04}-{m:02}-{d:02}"),
+            (Some(y), Some(m), None) => format!("{y:04}-{m:02}"),
+            (Some(y), ..) => format!("{y:04}"),
+            _ => String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Medium {
+    #[serde(default)]
+    pub format: Option<String>,
 }
 
 /// One AcoustID match for a fingerprint.
@@ -92,7 +136,7 @@ pub fn lookup(
         }
         let mut form: Vec<(String, String)> = vec![
             ("client".into(), CLIENT_KEY.into()),
-            ("meta".into(), "recordings releases".into()),
+            ("meta".into(), "recordings releases tracks".into()),
             ("format".into(), "json".into()),
             ("batch".into(), "1".into()),
         ];
