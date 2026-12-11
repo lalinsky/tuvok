@@ -5,7 +5,7 @@ mod plan;
 mod textdiff;
 mod ui;
 
-pub use plan::{FileNaming, FilePlan};
+pub use plan::{FileNaming, FilePlan, SaveResult, Saving};
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
@@ -303,6 +303,8 @@ pub enum Mode {
         /// First line shown, kept by the drawing code.
         offset: usize,
     },
+    /// Saving the files, showing how far it got.
+    Saving(Saving),
     /// Asking before quitting: `saving` files saving would change, and
     /// `ignored` unmatched files with edits that saving leaves out.
     ConfirmQuit { saving: usize, ignored: usize },
@@ -507,6 +509,18 @@ impl App {
             terminal.draw(|frame| ui::draw(frame, self))?;
             if let Some(pending) = self.pending.take() {
                 self.run_pending(pending);
+                continue;
+            }
+            // One file at a time, redrawing in between. Keys pressed
+            // meanwhile are dropped, so they don't act on what comes after.
+            if let Mode::Saving(mut saving) = std::mem::replace(&mut self.mode, Mode::Normal) {
+                match self.save_next(&mut saving) {
+                    Some(result) => self.saved(result),
+                    None => self.mode = Mode::Saving(saving),
+                }
+                while event::poll(Duration::ZERO)? {
+                    event::read()?;
+                }
                 continue;
             }
             // While a notice counts down, redraw when the next dot goes.
@@ -950,6 +964,25 @@ impl App {
         }
     }
 
+    /// Says what saving did.
+    fn saved(&mut self, result: SaveResult) {
+        let verb = match self.naming.as_ref().map(|n| n.mode) {
+            Some(crate::config::FileMode::Copy) => "copied",
+            Some(crate::config::FileMode::Rename) => "renamed",
+            _ => "moved",
+        };
+        let mut status = format!("Tagged {} files", result.tagged);
+        if result.placed > 0 {
+            status.push_str(&format!(", {verb} {}", result.placed));
+        }
+        if result.errors.is_empty() {
+            self.notice(status);
+        } else {
+            status.push_str(&format!(" · {} problems: {}", result.errors.len(), result.errors.join("; ")));
+            self.message(status);
+        }
+    }
+
     /// Opens the save overview, if there's anything to save.
     fn open_save(&mut self) {
         let plans = self.plan();
@@ -1122,22 +1155,7 @@ impl App {
                 let last = plans.len().saturating_sub(1);
                 let cursor = match key.code {
                     KeyCode::Char('y') => {
-                        let result = self.save();
-                        let verb = match self.naming.as_ref().map(|n| n.mode) {
-                            Some(crate::config::FileMode::Copy) => "copied",
-                            Some(crate::config::FileMode::Rename) => "renamed",
-                            _ => "moved",
-                        };
-                        let mut status = format!("Tagged {} files", result.tagged);
-                        if result.placed > 0 {
-                            status.push_str(&format!(", {verb} {}", result.placed));
-                        }
-                        if result.errors.is_empty() {
-                            self.notice(status);
-                        } else {
-                            status.push_str(&format!(" · {} problems: {}", result.errors.len(), result.errors.join("; ")));
-                            self.message(status);
-                        }
+                        self.mode = Mode::Saving(self.start_save());
                         return;
                     }
                     KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') => return,
@@ -1192,6 +1210,8 @@ impl App {
                 _ => Mode::ConfirmQuit { saving, ignored },
             },
             Mode::Warnings => Mode::Normal,
+            // The run loop drops keys while saving.
+            mode @ Mode::Saving(_) => mode,
             // Scrolls when it doesn't fit; drawing keeps the offset in range.
             Mode::Help { offset } => match key.code {
                 KeyCode::Down | KeyCode::Char('j') => Mode::Help { offset: offset + 1 },
@@ -1962,6 +1982,15 @@ mod tests {
         assert_eq!(app.plan().len(), 1);
         app.handle_key(KeyEvent::from(KeyCode::Char('q')));
         assert!(matches!(app.mode, Mode::ConfirmQuit { saving: 1, ignored: 0 }));
+        // Saving from there goes through the overview, and the run loop
+        // then saves file by file.
+        app.handle_key(KeyEvent::from(KeyCode::Char('s')));
+        assert!(matches!(app.mode, Mode::ConfirmSave { .. }));
+        app.handle_key(KeyEvent::from(KeyCode::Char('y')));
+        assert!(matches!(&app.mode, Mode::Saving(s) if s.plans.len() == 1 && s.done == 0));
+        // Keys don't stop it.
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(matches!(app.mode, Mode::Saving(_)));
     }
 
     #[test]
