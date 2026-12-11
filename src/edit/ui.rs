@@ -3,12 +3,12 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
-use ratatui::text::{Line, Span};
+use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap};
 
 use super::input::Input;
 use super::{App, CandidateRow, DiffField, DiffLine, Focus, MissingTrack, Mode, RowValue, TagRow, TrackLabel};
-use crate::{metadata, tags};
+use crate::tags;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let [header, body, footer] =
@@ -368,6 +368,8 @@ fn draw_tags(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let edit_style = Style::new().bg(Color::DarkGray).fg(Color::White);
     let mut cursor = None;
+    // Rows are as tall as their number of values.
+    let mut heights: Vec<u16> = Vec::new();
     let table_rows: Vec<Row> = rows
         .iter()
         .enumerate()
@@ -386,12 +388,17 @@ fn draw_tags(frame: &mut Frame, app: &mut App, area: Rect) {
             } else {
                 Line::from(row.label.clone()).magenta().italic()
             };
-            let show = |value: &RowValue| match value {
-                RowValue::Same(values) => Line::from(metadata::join_values(values).replace('\n', " ⏎ ")),
-                RowValue::Mixed(n) => Line::from(format!("‹{n} values›")).dark_gray().italic(),
+            // One line per value.
+            let show = |value: &RowValue| -> Text<'static> {
+                match value {
+                    RowValue::Same(values) => {
+                        Text::from_iter(values.iter().map(|v| Line::from(v.replace('\n', " ⏎ "))))
+                    }
+                    RowValue::Mixed(n) => Text::from(Line::from(format!("‹{n} values›")).dark_gray().italic()),
+                }
             };
             let mut value = if i >= existing_rows {
-                Line::default()
+                Text::default()
             } else if removed {
                 // What saving would remove.
                 show(&row.original).dark_gray().crossed_out()
@@ -414,12 +421,14 @@ fn draw_tags(frame: &mut Frame, app: &mut App, area: Rect) {
                     Cell::Name => name = line,
                     Cell::Value => {
                         name = name.bold();
-                        value = line;
+                        value = Text::from(line);
                     }
                 }
                 cursor = Some((cell, column));
             }
-            Row::new(vec![Line::from(marker), name, value])
+            let height = value.lines.len().max(1) as u16;
+            heights.push(height);
+            Row::new(vec![Text::from(Line::from(marker)), Text::from(name), value]).height(height)
         })
         .collect();
 
@@ -441,7 +450,7 @@ fn draw_tags(frame: &mut Frame, app: &mut App, area: Rect) {
 
     match (editing, cursor) {
         (Some((index, ..)), Some((cell, column))) => {
-            let y = inner.y + (index - state.offset()) as u16;
+            let y = inner.y + heights[state.offset()..index].iter().sum::<u16>();
             let x = match cell {
                 Cell::Name => inner.x + 2,
                 Cell::Value => value_x,
@@ -548,9 +557,9 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             }
         }
         Mode::EditValue { mixed: true, .. } => {
-            Line::from(" Enter apply to all files · Esc cancel · separate values with ; · empty keeps values").dark_gray()
+            Line::from(" Enter apply to all files · Esc cancel · empty keeps values · Ctrl-N another value").dark_gray()
         }
-        Mode::EditValue { .. } => Line::from(" Enter apply · Esc cancel · separate values with ;").dark_gray(),
+        Mode::EditValue { .. } => Line::from(" Enter apply · Esc cancel · Ctrl-N another value").dark_gray(),
         _ => match &app.status {
             Some(status) => Line::from(format!(" {status}")).yellow(),
             None => Line::from(format!(" {}", help(app))).dark_gray(),
@@ -564,7 +573,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
 fn help(app: &App) -> String {
     let mut keys: Vec<&str> = match app.focus {
         Focus::Files => vec!["space select", "A all", "Enter tags"],
-        Focus::Tags => vec!["e edit", "E edit multi-line", "a add", "d remove", "u revert"],
+        Focus::Tags => vec!["e edit", "E edit values", "a add", "d remove", "u revert"],
     };
     // The release keys are listed with the tracks, though they work anywhere.
     if app.album.is_some() && app.focus == Focus::Files {
@@ -581,12 +590,19 @@ fn draw_text_editor(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     let popup = centered(area, area.width.saturating_sub(8).max(40), area.height.saturating_sub(4).max(10));
     let targets = app.targets().len();
-    if let Mode::EditText { field, mixed, editor } = &mut app.mode {
+    if let Mode::EditText {
+        field,
+        mixed,
+        list,
+        editor,
+    } = &mut app.mode
+    {
         let scope = if targets > 1 {
             format!(" · {targets} files")
         } else {
             String::new()
         };
+        let kind = if *list { " · one value per line" } else { " · one multi-line value" };
         let hint = if *mixed {
             " Ctrl-S apply · Esc cancel · empty keeps values "
         } else {
@@ -594,7 +610,7 @@ fn draw_text_editor(frame: &mut Frame, app: &mut App) {
         };
         editor.set_block(
             Block::bordered()
-                .title(format!(" {field}{scope} "))
+                .title(format!(" {field}{scope}{kind} "))
                 .title_bottom(hint)
                 .border_style(Style::new().fg(Color::Cyan)),
         );

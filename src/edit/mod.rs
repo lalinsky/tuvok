@@ -213,10 +213,12 @@ pub enum Mode {
     AddField { input: Input, choice: usize, menu: bool },
     /// Editing the values of a field inline.
     EditValue { field: String, mixed: bool, input: Input },
-    /// Editing a single multi-line value (lyrics, long comments).
+    /// Editing in a text editor popup: the values one per line (`list`),
+    /// or a single multi-line value (lyrics).
     EditText {
         field: String,
         mixed: bool,
+        list: bool,
         editor: Box<TextArea<'static>>,
     },
     ConfirmSave { scroll: u16 },
@@ -584,39 +586,50 @@ impl App {
         self.clamp_tag_cursor();
     }
 
-    /// Starts editing a field: inline, or in the multi-line editor for
-    /// lyrics, values containing line breaks, or when `multiline` is set.
-    fn start_edit(&mut self, name: String, multiline: bool) {
+    /// Starts editing a field. A single value is edited inline; several
+    /// values, or any field when `list` is set, in an editor with one value
+    /// per line. Lyrics and values with line breaks get a text editor for
+    /// one value.
+    fn start_edit(&mut self, name: String, list: bool) {
         let row = self.rows().into_iter().find(|r| r.name == name);
         let (values, mixed) = match row.map(|r| r.value) {
             Some(RowValue::Same(values)) => (values, false),
             Some(RowValue::Mixed(_)) => (vec![], true),
             None => (vec![], false),
         };
-        let has_newline = values.iter().any(|v| v.contains('\n'));
-        if multiline || has_newline || is_multiline_field(&name) {
-            if values.len() > 1 {
-                self.status = Some(format!("{name} has multiple values, edit it inline with e"));
-                return;
-            }
-            let lines = values
-                .first()
-                .map(|v| v.lines().map(String::from).collect())
-                .unwrap_or_default();
-            let mut editor = TextArea::new(lines);
-            editor.set_cursor_line_style(ratatui::style::Style::new());
-            self.mode = Mode::EditText {
-                field: name,
-                mixed,
-                editor: Box::new(editor),
-            };
-        } else {
-            self.mode = Mode::EditValue {
-                field: name,
-                mixed,
-                input: Input::new(metadata::join_values(&values)),
-            };
+        let text = values.iter().any(|v| v.contains('\n')) || is_multiline_field(&name);
+        if text && values.len() > 1 {
+            self.status = Some(format!("{name} has several multi-line values, which tuvok can't edit yet"));
+            return;
         }
+        enum Editor {
+            Popup(Vec<String>),
+            Inline(String),
+        }
+        let editor = if text {
+            Editor::Popup(values.first().map(|v| v.lines().map(String::from).collect()).unwrap_or_default())
+        } else if list || values.len() > 1 {
+            Editor::Popup(values)
+        } else {
+            Editor::Inline(values.into_iter().next().unwrap_or_default())
+        };
+        self.mode = match editor {
+            Editor::Popup(lines) => {
+                let mut editor = TextArea::new(lines);
+                editor.set_cursor_line_style(ratatui::style::Style::new());
+                Mode::EditText {
+                    field: name,
+                    mixed,
+                    list: !text,
+                    editor: Box::new(editor),
+                }
+            }
+            Editor::Inline(value) => Mode::EditValue {
+                field: name,
+                mixed,
+                input: Input::new(value),
+            },
+        };
     }
 
     /// Applies an edited value. An empty value for a field that differs
@@ -735,32 +748,69 @@ impl App {
                     }
                 }
             }
+            // Ctrl-N adds another value: on to the list editor, with the
+            // cursor on a new line.
+            Mode::EditValue { field, mixed, input }
+                if key.code == KeyCode::Char('n') && key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                let mut lines = vec![input.text().to_string()];
+                if !input.text().is_empty() {
+                    lines.push(String::new());
+                }
+                let mut editor = TextArea::new(lines);
+                editor.set_cursor_line_style(ratatui::style::Style::new());
+                editor.move_cursor(ratatui_textarea::CursorMove::Bottom);
+                Mode::EditText {
+                    field,
+                    mixed,
+                    list: true,
+                    editor: Box::new(editor),
+                }
+            }
             Mode::EditValue { field, mixed, mut input } => match input.handle_key(key) {
                 InputResult::Continue => Mode::EditValue { field, mixed, input },
                 InputResult::Cancel => Mode::Normal,
                 InputResult::Submit => {
-                    self.commit_edit(&field, mixed, metadata::split_values(input.text()));
+                    // The text is the value, as typed.
+                    let values = if input.text().is_empty() { vec![] } else { vec![input.text().to_string()] };
+                    self.commit_edit(&field, mixed, values);
                     Mode::Normal
                 }
             },
-            Mode::EditText { field, mixed, mut editor } => {
+            Mode::EditText {
+                field,
+                mixed,
+                list,
+                mut editor,
+            } => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 match key.code {
                     KeyCode::Esc => Mode::Normal,
                     KeyCode::Char('s') if ctrl => {
-                        let text = editor.lines().join("\n");
-                        let text = text.trim_end();
-                        let values = if text.trim().is_empty() {
-                            vec![]
+                        let values = if list {
+                            // One value per line; blank lines don't count.
+                            editor
+                                .lines()
+                                .iter()
+                                .filter(|line| !line.trim().is_empty())
+                                .cloned()
+                                .collect()
                         } else {
-                            vec![text.to_string()]
+                            let text = editor.lines().join("\n");
+                            let text = text.trim_end();
+                            if text.trim().is_empty() { vec![] } else { vec![text.to_string()] }
                         };
                         self.commit_edit(&field, mixed, values);
                         Mode::Normal
                     }
                     _ => {
                         editor.input(key);
-                        Mode::EditText { field, mixed, editor }
+                        Mode::EditText {
+                            field,
+                            mixed,
+                            list,
+                            editor,
+                        }
                     }
                 }
             }
@@ -1272,5 +1322,48 @@ mod tests {
             files: vec![FileUpdate { path: PathBuf::from("1.flac"), base, track: None }],
         });
         assert_eq!(app.files[0].metadata.get("album"), Some(&["Mine".to_string()][..]));
+    }
+
+    #[test]
+    fn inline_values_are_taken_as_typed() {
+        let mut app = app();
+        app.focus = Focus::Tags;
+        app.start_edit("title".into(), false);
+        let Mode::EditValue { mixed, .. } = app.mode else { panic!("not inline") };
+        app.mode = Mode::EditValue { field: "title".into(), mixed, input: Input::new("AC; DC".into()) };
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.files[0].metadata.get("title"), Some(&["AC; DC".to_string()][..]));
+    }
+
+    #[test]
+    fn several_values_open_the_list_editor() {
+        let mut app = App::new(vec![entry("1.flac", &[("artists", &["A", "B"]), ("title", &["T"])])]);
+        app.focus = Focus::Tags;
+        app.start_edit("artists".into(), false);
+        assert!(matches!(&app.mode, Mode::EditText { list: true, editor, .. } if editor.lines() == ["A", "B"]));
+        let Mode::EditText { editor, .. } = &mut app.mode else { unreachable!() };
+        editor.set_yank_text("\n\nC; D");
+        editor.move_cursor(ratatui_textarea::CursorMove::Bottom);
+        editor.move_cursor(ratatui_textarea::CursorMove::End);
+        editor.paste();
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(
+            app.files[0].metadata.get("artists"),
+            Some(&["A".to_string(), "B".to_string(), "C; D".to_string()][..])
+        );
+        // `E` gives the list editor for a single value too.
+        app.start_edit("title".into(), true);
+        assert!(matches!(&app.mode, Mode::EditText { list: true, .. }));
+    }
+
+    #[test]
+    fn ctrl_n_adds_a_value() {
+        let mut app = app();
+        app.focus = Focus::Tags;
+        app.start_edit("title".into(), false);
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::from(KeyCode::Char('X')));
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(app.files[0].metadata.get("title"), Some(&["One".to_string(), "X".to_string()][..]));
     }
 }

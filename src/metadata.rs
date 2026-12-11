@@ -109,15 +109,6 @@ pub fn join_values(values: &[String]) -> String {
     values.join(MULTI_VALUE_SEPARATOR)
 }
 
-/// Splits an edited string back into values, dropping empty ones.
-pub fn split_values(text: &str) -> Vec<String> {
-    text.split(MULTI_VALUE_SEPARATOR.trim())
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(String::from)
-        .collect()
-}
-
 /// Whether a field name is valid as an internal name.
 ///
 /// A name is a lowercase key, optionally followed by `:description` as in
@@ -154,13 +145,6 @@ mod tests {
         b.set("artist", vec!["A".into()]);
         b.set("title", vec!["T".into()]);
         assert_eq!(a, b);
-    }
-
-    #[test]
-    fn split_and_join() {
-        let values = split_values("Foo; Bar ;;  Baz");
-        assert_eq!(values, vec!["Foo", "Bar", "Baz"]);
-        assert_eq!(join_values(&values), "Foo; Bar; Baz");
     }
 
     #[test]
