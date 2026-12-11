@@ -513,11 +513,7 @@ impl App {
             }
             // One file at a time, redrawing in between. Keys pressed
             // meanwhile are dropped, so they don't act on what comes after.
-            if let Mode::Saving(mut saving) = std::mem::replace(&mut self.mode, Mode::Normal) {
-                match self.save_next(&mut saving) {
-                    Some(result) => self.saved(result),
-                    None => self.mode = Mode::Saving(saving),
-                }
+            if self.save_step() {
                 while event::poll(Duration::ZERO)? {
                     event::read()?;
                 }
@@ -962,6 +958,21 @@ impl App {
         if let Some(i) = self.rows().iter().position(|r| r.name == name) {
             self.tag_state.select(Some(i));
         }
+    }
+
+    /// Saves the next file, if saving; returns whether it was. Other
+    /// modes are left alone.
+    fn save_step(&mut self) -> bool {
+        let Mode::Saving(saving) = &mut self.mode else { return false };
+        let mut saving = std::mem::take(saving);
+        match self.save_next(&mut saving) {
+            Some(result) => {
+                self.mode = Mode::Normal;
+                self.saved(result);
+            }
+            None => self.mode = Mode::Saving(saving),
+        }
+        true
     }
 
     /// Says what saving did.
@@ -1991,6 +2002,17 @@ mod tests {
         // Keys don't stop it.
         app.handle_key(KeyEvent::from(KeyCode::Esc));
         assert!(matches!(app.mode, Mode::Saving(_)));
+    }
+
+    #[test]
+    fn save_step_leaves_other_modes_alone() {
+        let mut app = album_app();
+        app.files[0].metadata.set("title", vec!["Mine".into()]);
+        app.handle_key(KeyEvent::from(KeyCode::Char('q')));
+        assert!(!app.save_step());
+        assert!(matches!(app.mode, Mode::ConfirmQuit { .. }));
+        app.handle_key(KeyEvent::from(KeyCode::Char('y')));
+        assert!(app.quit);
     }
 
     #[test]

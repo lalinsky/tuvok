@@ -12,6 +12,7 @@ use crate::naming::Naming;
 use super::{App, FileEntry};
 
 /// Saving under way, one file at a time.
+#[derive(Default)]
 pub struct Saving {
     pub plans: Vec<FilePlan>,
     /// How many of `plans` are done.
