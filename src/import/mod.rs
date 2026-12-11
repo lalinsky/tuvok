@@ -306,6 +306,20 @@ pub fn run(paths: &[PathBuf], release: Option<&str>) -> Result<()> {
     edit::run_album(entries, Some(update.album), Some(Box::new(source)), errors.len())
 }
 
+/// Removes what an import doesn't keep by default: fields tuvok doesn't
+/// interpret (other taggers' leftovers like `ALBUM_ARTIST` or `TRACKC`),
+/// and fields with only empty values. `u` in the editor keeps them.
+fn remove_unwanted(metadata: &mut Metadata) {
+    let unwanted: Vec<String> = metadata
+        .iter()
+        .filter(|(name, values)| !crate::tags::is_native(name) || values.iter().all(|v| v.is_empty()))
+        .map(|(name, _)| name.to_string())
+        .collect();
+    for name in unwanted {
+        metadata.remove(&name);
+    }
+}
+
 /// AcoustID's description of each release it found, by ID.
 fn acoustid_releases(matches: &[Vec<acoustid::Match>]) -> HashMap<String, acoustid::Release> {
     let mut releases = HashMap::new();
@@ -408,6 +422,7 @@ impl ImportSource {
                 let medium = &release.media[track.medium];
                 let tags = mbtags::track_metadata(release, medium, &medium.tracks[track.track]);
                 mbtags::apply(&mut base, &tags);
+                remove_unwanted(&mut base);
                 let signals = matching::pair_signals(&self.infos[i], track, multi_disc)
                     .into_iter()
                     .map(|s| MatchSignal {

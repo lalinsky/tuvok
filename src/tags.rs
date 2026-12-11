@@ -115,9 +115,26 @@ pub fn description(name: &str) -> Option<&'static str> {
         .map(|(_, d)| *d)
 }
 
+/// Whether tuvok interprets the field, i.e. it's one of Picard's fields
+/// (or a `name:description` variant of one). Other fields are kept as the
+/// format stores them, under a raw name.
+pub fn is_native(name: &str) -> bool {
+    !name.starts_with('~') && description(name).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_fields() {
+        assert!(is_native("albumartist"));
+        assert!(is_native("comment:foo"));
+        assert!(!is_native("album_artist"));
+        assert!(!is_native("trackc"));
+        assert!(!is_native("~id3:TXXX:albumartist"));
+        assert!(!is_native("~mp4:foo"));
+    }
 
     #[test]
     fn descriptions() {

@@ -161,8 +161,43 @@ pub enum RowValue {
 #[derive(Debug, Clone)]
 pub struct TagRow {
     pub name: String,
+    /// The name as shown: the internal name for native fields, the name the
+    /// format stores otherwise.
+    pub label: String,
+    /// Whether tuvok interprets the field (see [`tags::is_native`]).
+    pub native: bool,
     pub value: RowValue,
+    /// The values in the files, to show what a removal removes.
+    pub original: RowValue,
     pub modified: bool,
+}
+
+impl TagRow {
+    /// A row for a field being added or edited that no file has yet.
+    pub fn new_field(name: String) -> Self {
+        Self {
+            label: name.clone(),
+            native: true,
+            name,
+            value: RowValue::Same(vec![]),
+            original: RowValue::Same(vec![]),
+            modified: true,
+        }
+    }
+
+    /// Whether the field is being removed from all target files.
+    pub fn removed(&self) -> bool {
+        self.value == RowValue::Same(vec![]) && self.original != RowValue::Same(vec![])
+    }
+}
+
+fn row_value(per_file: &[&[String]]) -> RowValue {
+    let distinct: HashSet<&[String]> = per_file.iter().copied().collect();
+    if distinct.len() == 1 {
+        RowValue::Same(per_file[0].to_vec())
+    } else {
+        RowValue::Mixed(distinct.len())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -437,27 +472,29 @@ impl App {
             .flat_map(|f| f.original.names().chain(f.metadata.names()))
             .filter(|name| seen.insert(*name))
             .collect();
-        names.sort_by_key(|name| metadata::field_sort_key(name));
+        // Fields tuvok doesn't interpret go last.
+        names.sort_by_key(|name| (!tags::is_native(name), metadata::field_sort_key(name)));
+        let format = targets.first().map(|f| f.format);
 
         names
             .into_iter()
             .map(|name| {
-                let per_file: Vec<&[String]> = targets
-                    .iter()
-                    .map(|f| f.metadata.get(name).unwrap_or(&[]))
-                    .collect();
-                let distinct: HashSet<&[String]> = per_file.iter().copied().collect();
-                let value = if distinct.len() == 1 {
-                    RowValue::Same(per_file[0].to_vec())
-                } else {
-                    RowValue::Mixed(distinct.len())
+                let values = |m: fn(&FileEntry) -> &Metadata| -> Vec<&[String]> {
+                    targets.iter().map(|f| m(f).get(name).unwrap_or(&[])).collect()
                 };
                 let modified = targets
                     .iter()
                     .any(|f| f.original.get(name) != f.metadata.get(name));
+                let native = tags::is_native(name);
                 TagRow {
                     name: name.to_string(),
-                    value,
+                    label: match format {
+                        Some(format) if !native => format.stored_name(name),
+                        _ => name.to_string(),
+                    },
+                    native,
+                    value: row_value(&values(|f| &f.metadata)),
+                    original: row_value(&values(|f| &f.original)),
                     modified,
                 }
             })

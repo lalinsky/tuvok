@@ -337,22 +337,14 @@ fn draw_tags(frame: &mut Frame, app: &mut App, area: Rect) {
     let existing_rows = rows.len();
     let editing = match &app.mode {
         Mode::AddField { input, .. } => {
-            rows.push(TagRow {
-                name: input.text().to_string(),
-                value: RowValue::Same(vec![]),
-                modified: true,
-            });
+            rows.push(TagRow::new_field(input.text().to_string()));
             Some((rows.len() - 1, Cell::Name, input))
         }
         Mode::EditValue { field, input, .. } => {
             let index = match rows.iter().position(|r| &r.name == field) {
                 Some(index) => index,
                 None => {
-                    rows.push(TagRow {
-                        name: field.clone(),
-                        value: RowValue::Same(vec![]),
-                        modified: true,
-                    });
+                    rows.push(TagRow::new_field(field.clone()));
                     rows.len() - 1
                 }
             };
@@ -365,7 +357,7 @@ fn draw_tags(frame: &mut Frame, app: &mut App, area: Rect) {
     let inner = block.inner(area);
     let name_width = rows
         .iter()
-        .map(|r| r.name.chars().count() + 1)
+        .map(|r| r.label.chars().count() + 1)
         .max()
         .unwrap_or(0)
         .clamp(8, 30) as u16;
@@ -379,14 +371,35 @@ fn draw_tags(frame: &mut Frame, app: &mut App, area: Rect) {
         .iter()
         .enumerate()
         .map(|(i, row)| {
-            let marker = if row.modified { "✎".yellow() } else { " ".into() };
-            let mut name = Line::from(row.name.clone()).gray();
-            let mut value = match &row.value {
-                _ if i >= existing_rows => Line::default(),
-                RowValue::Same(values) if values.is_empty() => Line::from("(removed)").dark_gray().italic(),
+            let removed = i < existing_rows && row.removed();
+            let marker = if removed {
+                "✗".red()
+            } else if row.modified {
+                "✎".yellow()
+            } else {
+                " ".into()
+            };
+            // Fields tuvok doesn't interpret show the name the file uses.
+            let mut name = if row.native {
+                Line::from(row.name.clone()).gray()
+            } else {
+                Line::from(row.label.clone()).magenta().italic()
+            };
+            let show = |value: &RowValue| match value {
                 RowValue::Same(values) => Line::from(metadata::join_values(values).replace('\n', " ⏎ ")),
                 RowValue::Mixed(n) => Line::from(format!("‹{n} values›")).dark_gray().italic(),
             };
+            let mut value = if i >= existing_rows {
+                Line::default()
+            } else if removed {
+                // What saving would remove.
+                show(&row.original).dark_gray().crossed_out()
+            } else {
+                show(&row.value)
+            };
+            if removed {
+                name = name.dark_gray().crossed_out();
+            }
             if let Some((index, cell, input)) = editing
                 && index == i
             {

@@ -30,6 +30,16 @@ pub enum Format {
 }
 
 impl Format {
+    /// How a field tuvok doesn't interpret is stored in this format, e.g.
+    /// `ALBUM_ARTIST` in Vorbis comments or `TXXX:foo` in ID3.
+    pub fn stored_name(self, name: &str) -> String {
+        match self {
+            Format::Flac | Format::OggVorbis | Format::Opus => name.to_ascii_uppercase(),
+            Format::Mp3 => format!("TXXX:{}", name.strip_prefix("~id3:TXXX:").unwrap_or(name)),
+            Format::Mp4 => format!("----:{}", name.strip_prefix("~mp4:").unwrap_or(name)),
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Format::Flac => "FLAC",
