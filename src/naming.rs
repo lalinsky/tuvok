@@ -131,7 +131,9 @@ mod tests {
     fn path(script: &str, fields: &[(&str, &[&str])], multiartist: bool) -> String {
         let naming = Naming::parse(script).unwrap();
         let file = Path::new("/music/in/01 Track.FLAC");
-        naming.relative_path(&metadata(fields), file, &hidden(multiartist)).to_string_lossy().into_owned()
+        let path = naming.relative_path(&metadata(fields), file, &hidden(multiartist));
+        // With `/` between names, also on Windows.
+        path.iter().map(|name| name.to_string_lossy()).collect::<Vec<_>>().join("/")
     }
 
     #[test]

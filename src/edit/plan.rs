@@ -361,7 +361,10 @@ fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
             use std::os::unix::fs::PermissionsExt;
             permissions.set_mode(permissions.mode() | 0o200);
         }
+        // Only clears the read-only attribute here; the lint is about Unix,
+        // where it would make the file writable by everyone.
         #[cfg(not(unix))]
+        #[allow(clippy::permissions_set_readonly_false)]
         permissions.set_readonly(false);
         out.set_permissions(permissions)?;
         out.sync_all()?;
@@ -479,7 +482,8 @@ mod tests {
         let target = library.join("Artist/Album/Song.flac");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "audio");
         assert_eq!(app.files[0].path, target);
-        assert_eq!(app.files[0].display, "Artist/Album/Song.flac");
+        // Compared as paths, as Windows separates names with `\`.
+        assert_eq!(Path::new(&app.files[0].display), Path::new("Artist/Album/Song.flac"));
         // The emptied album folder goes, but nothing above it.
         assert!(!source.exists());
         assert!(dir.path().join("in").exists());
